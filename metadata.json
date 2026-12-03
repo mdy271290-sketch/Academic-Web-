@@ -1,0 +1,6 @@
+{
+  "name": "Excellence Teaching Home",
+  "description": "Excellence Teaching Home — Complete professional online & offline coaching academy platform with dedicated E-Book reader app for academic and non-academic reading.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
