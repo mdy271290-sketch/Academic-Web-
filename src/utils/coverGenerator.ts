@@ -1,6 +1,12 @@
 export function isSafeUrl(url?: string): boolean {
   if (!url) return false;
-  if (url.startsWith('/assets/') || url.startsWith('data:image/') || url.startsWith('data:application/pdf')) {
+  if (
+    url.startsWith('/assets/') ||
+    url.startsWith('/src/assets/') ||
+    url.startsWith('/api/entertainment/media/') ||
+    url.startsWith('data:image/') ||
+    url.startsWith('data:application/pdf')
+  ) {
     return true;
   }
   try {
@@ -17,6 +23,63 @@ export function readFileAsDataUrl(file: File): Promise<string> {
     reader.onload = () => resolve(String(reader.result || ''));
     reader.onerror = () => reject(new Error('Failed to read file'));
     reader.readAsDataURL(file);
+  });
+}
+
+export function validatePdfFileSize(file: File, maxMb = 6.5): { ok: boolean; error?: string } {
+  const maxBytes = maxMb * 1024 * 1024;
+  if (file.size > maxBytes) {
+    return {
+      ok: false,
+      error: `ফাইলের সাইজ ${maxMb} মেগাবাইটের কম হতে হবে (বর্তমান সাইজ: ${(file.size / (1024 * 1024)).toFixed(1)} MB)।`,
+    };
+  }
+  return { ok: true };
+}
+
+export async function compressImageFileToDataUrl(
+  file: File,
+  maxDim = 1280,
+  quality = 0.82
+): Promise<string> {
+  const raw = await readFileAsDataUrl(file);
+  if (!raw.startsWith('data:image/')) return raw;
+
+  return new Promise((resolve) => {
+    const img = new Image();
+    img.onload = () => {
+      try {
+        let { width, height } = img;
+        if (!width || !height) {
+          resolve(raw);
+          return;
+        }
+        if (width > maxDim || height > maxDim) {
+          if (width >= height) {
+            height = Math.round((height * maxDim) / width);
+            width = maxDim;
+          } else {
+            width = Math.round((width * maxDim) / height);
+            height = maxDim;
+          }
+        }
+        const canvas = document.createElement('canvas');
+        canvas.width = width;
+        canvas.height = height;
+        const ctx = canvas.getContext('2d');
+        if (!ctx) {
+          resolve(raw);
+          return;
+        }
+        ctx.drawImage(img, 0, 0, width, height);
+        const compressed = canvas.toDataURL('image/jpeg', quality);
+        resolve(compressed && compressed.length < raw.length ? compressed : raw);
+      } catch {
+        resolve(raw);
+      }
+    };
+    img.onerror = () => resolve(raw);
+    img.src = raw;
   });
 }
 
@@ -126,3 +189,104 @@ export function generateBookCoverDataUrl(params: {
 
   return canvas.toDataURL('image/png');
 }
+
+export function generateArticleThumbnailDataUrl(params: {
+  title: string;
+  author?: string;
+  category?: string;
+  type?: 'Article' | 'Blog';
+  tags?: string[];
+}): string {
+  const canvas = document.createElement('canvas');
+  canvas.width = 960;
+  canvas.height = 540;
+  const ctx = canvas.getContext('2d');
+  if (!ctx) return '';
+
+  const isBlog = params.type === 'Blog';
+  const grad = ctx.createLinearGradient(0, 0, 960, 540);
+  if (isBlog) {
+    grad.addColorStop(0, '#0f172a');
+    grad.addColorStop(0.55, '#451a03');
+    grad.addColorStop(1, '#78350f');
+  } else {
+    grad.addColorStop(0, '#0f172a');
+    grad.addColorStop(0.55, '#0c4a6e');
+    grad.addColorStop(1, '#1e3a8a');
+  }
+  ctx.fillStyle = grad;
+  ctx.fillRect(0, 0, 960, 540);
+
+  // Decorative background rings
+  ctx.fillStyle = isBlog ? 'rgba(245, 158, 11, 0.12)' : 'rgba(56, 189, 248, 0.12)';
+  ctx.beginPath();
+  ctx.arc(820, 110, 180, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.beginPath();
+  ctx.arc(140, 460, 130, 0, Math.PI * 2);
+  ctx.fill();
+
+  const accent = isBlog ? '#fbbf24' : '#38bdf8';
+
+  // Top Type + Category Pill
+  ctx.fillStyle = accent;
+  ctx.fillRect(60, 56, 12, 30);
+  ctx.font = '700 18px "Plus Jakarta Sans", "Hind Siliguri", sans-serif';
+  ctx.textAlign = 'left';
+  const badgeText = `${isBlog ? 'ব্লগ পোস্ট' : 'শিক্ষামূলক আর্টিকেল'}  ·  ${params.category || 'সাধারণ'}`;
+  ctx.fillText(badgeText, 86, 78);
+
+  // Multi-line Title wrapping
+  ctx.fillStyle = '#ffffff';
+  ctx.font = '800 44px "Plus Jakarta Sans", "Hind Siliguri", sans-serif';
+  const words = (params.title || 'Excellence Teaching Home আর্টিকেল').trim().split(/\s+/);
+  const lines: string[] = [];
+  let line = '';
+  for (const w of words) {
+    const test = line ? `${line} ${w}` : w;
+    if (ctx.measureText(test).width > 820) {
+      if (line) lines.push(line);
+      line = w;
+    } else {
+      line = test;
+    }
+  }
+  if (line) lines.push(line);
+
+  let y = 165;
+  for (const l of lines.slice(0, 4)) {
+    ctx.fillText(l, 60, y);
+    y += 60;
+  }
+
+  // Hashtag chips
+  const tags = (params.tags || []).slice(0, 5);
+  if (tags.length > 0) {
+    let tx = 60;
+    const ty = Math.max(y + 22, 380);
+    ctx.font = '700 16px "Plus Jakarta Sans", "Hind Siliguri", sans-serif';
+    for (const tag of tags) {
+      const label = tag.startsWith('#') ? tag : `#${tag}`;
+      const w = ctx.measureText(label).width + 24;
+      if (tx + w > 900) break;
+      ctx.fillStyle = 'rgba(255,255,255,0.14)';
+      ctx.fillRect(tx, ty - 24, w, 34);
+      ctx.fillStyle = accent;
+      ctx.fillText(label, tx + 12, ty - 2);
+      tx += w + 12;
+    }
+  }
+
+  // Footer Author & Brand
+  ctx.fillStyle = 'rgba(255,255,255,0.85)';
+  ctx.font = '600 18px "Plus Jakarta Sans", "Hind Siliguri", sans-serif';
+  ctx.fillText(`লেখক: ${params.author || 'Excellence Teaching Home'}`, 60, 488);
+
+  ctx.textAlign = 'right';
+  ctx.fillStyle = accent;
+  ctx.font = '700 16px "Plus Jakarta Sans", "Hind Siliguri", sans-serif';
+  ctx.fillText('Excellence Teaching Home', 900, 488);
+
+  return canvas.toDataURL('image/png');
+}
+

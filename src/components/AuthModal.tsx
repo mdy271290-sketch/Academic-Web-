@@ -1,8 +1,11 @@
 import React, { useState, useEffect } from 'react';
 import { motion, AnimatePresence } from 'motion/react';
-import { X, Mail, Phone, Lock, UserPlus, ArrowRight, Upload, CheckCircle2, KeyRound, Eye, EyeOff } from 'lucide-react';
+import { X, Mail, Phone, Lock, UserPlus, ArrowRight, Upload, CheckCircle2, KeyRound, Eye, EyeOff, Sparkles, GraduationCap, Plus } from 'lucide-react';
 import { User } from '../types';
 import { readFileAsDataUrl } from '../utils/coverGenerator';
+import { CharacterAvatarModal } from './CharacterAvatarModal';
+import { auth, signInWithFirebaseGoogle } from '../firebase';
+import { fetchMyUserProfileFromCloud, syncUserProfileDirectToCloud } from '../utils/cloudSync';
 
 interface AuthModalProps {
   open: boolean;
@@ -43,6 +46,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
   const [recoverSent, setRecoverSent] = useState(false);
 
   // Registration state
+  const [registerRole, setRegisterRole] = useState<'Student' | 'Teacher'>('Student');
   const [regForm, setRegForm] = useState({
     name: '',
     email: '',
@@ -58,9 +62,40 @@ export const AuthModal: React.FC<AuthModalProps> = ({
     address: '',
     dreams: '',
     avatar: '',
+    coverPhoto: '',
     guardianConsent: true,
   });
 
+  // Teacher registration multi-subject state
+  const [teacherForm, setTeacherForm] = useState({
+    name: '',
+    fatherName: '',
+    mobile: '',
+    email: '',
+    password: '',
+    designation: 'শিক্ষক (Instructor)',
+    institution: '',
+    avatar: '',
+  });
+  const [teacherSubjects, setTeacherSubjects] = useState<string[]>([]);
+  const [subjectDraft, setSubjectDraft] = useState('');
+
+  const QUICK_TEACHER_SUBJECTS = [
+    'বাংলা',
+    'ইংরেজি',
+    'গণিত',
+    'পদার্থবিজ্ঞান',
+    'রসায়ন',
+    'জীববিজ্ঞান',
+    'আইসিটি',
+    'হিসাববিজ্ঞান',
+    'ফিন্যান্স',
+    'ইসলাম শিক্ষা',
+    'বাংলাদেশ ও বিশ্বপরিচয়',
+    'সাধারণ জ্ঞান',
+  ];
+
+  const [avatarModalOpen, setAvatarModalOpen] = useState(false);
   const [errorMsg, setErrorMsg] = useState('');
   const [submitting, setSubmitting] = useState(false);
 
@@ -130,6 +165,43 @@ export const AuthModal: React.FC<AuthModalProps> = ({
       onSuccess(data.token, data.user, 'সফলভাবে লগইন সম্পন্ন হয়েছে!');
     } catch {
       setErrorMsg('সার্ভারের সাথে সংযোগ করা যায়নি।');
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  const handleGooglePopupSignIn = async () => {
+    setErrorMsg('');
+    setSubmitting(true);
+    try {
+      const fbUser = await signInWithFirebaseGoogle();
+      const gEmail = (fbUser.email || '').trim().toLowerCase();
+      if (!gEmail) {
+        setErrorMsg('Google অ্যাকাউন্ট থেকে ইমেইল পাওয়া যায়নি।');
+        return;
+      }
+      setEmail(gEmail);
+      setLoginMethod('google');
+      const idToken = await fbUser.getIdToken();
+      const cloudProfile = gEmail === 'mdy271290@gmail.com' ? null : await fetchMyUserProfileFromCloud(fbUser.uid);
+      const res = await fetch('/api/auth/firebase-session', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ idToken, cloudProfile }),
+      });
+      const data = await res.json();
+      if (!res.ok || !data.success) {
+        setErrorMsg(data.message || 'Google লগইন ব্যর্থ হয়েছে।');
+        return;
+      }
+      if (data.user && data.user.role !== 'Admin') {
+        await syncUserProfileDirectToCloud(data.user);
+      }
+      onSuccess(data.token, data.user, 'Google অ্যাকাউন্ট দিয়ে সফলভাবে লগইন সম্পন্ন হয়েছে!');
+    } catch (err: any) {
+      if (err?.code !== 'auth/popup-closed-by-user') {
+        setErrorMsg('Google সাইন-ইন পপআপ সম্পন্ন করা যায়নি। নিচে আপনার Gmail লিখেও প্রবেশ করতে পারেন।');
+      }
     } finally {
       setSubmitting(false);
     }
@@ -218,22 +290,84 @@ export const AuthModal: React.FC<AuthModalProps> = ({
     }
   };
 
+  const addTeacherSubject = (raw?: string) => {
+    const source = raw !== undefined ? raw : subjectDraft;
+    const parts = source
+      .split(/[,।\n]+/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+    if (parts.length === 0) return;
+    setTeacherSubjects((prev) => Array.from(new Set([...prev, ...parts])));
+    if (raw === undefined) setSubjectDraft('');
+  };
+
+  const removeTeacherSubject = (subj: string) => {
+    setTeacherSubjects((prev) => prev.filter((s) => s !== subj));
+  };
+
+  const handleTeacherAvatarUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    if (file.size > 3 * 1024 * 1024) {
+      setErrorMsg('ছবির সাইজ ৩ মেগাবাইটের কম হতে হবে।');
+      return;
+    }
+    try {
+      const dataUrl = await readFileAsDataUrl(file);
+      setTeacherForm((prev) => ({ ...prev, avatar: dataUrl }));
+      setErrorMsg('');
+    } catch {
+      setErrorMsg('ছবি লোড করা যায়নি।');
+    }
+  };
+
   const submitRegister = async (e: React.FormEvent) => {
     e.preventDefault();
     setErrorMsg('');
+
+    let payload: any;
+    if (registerRole === 'Teacher') {
+      const draftExtras = subjectDraft
+        .split(/[,।\n]+/)
+        .map((s) => s.trim())
+        .filter(Boolean);
+      const finalSubjects = Array.from(new Set([...teacherSubjects, ...draftExtras]));
+      if (finalSubjects.length === 0) {
+        setErrorMsg('অনুগ্রহ করে আপনি কী কী বিষয় পড়ান (কমপক্ষে একটি সাবজেক্ট) যুক্ত করুন।');
+        return;
+      }
+      payload = {
+        accountType: 'Teacher',
+        ...teacherForm,
+        subjects: finalSubjects,
+      };
+    } else {
+      payload = {
+        accountType: 'Student',
+        ...regForm,
+      };
+    }
+
     setSubmitting(true);
     try {
       const res = await fetch('/api/auth/register', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(regForm),
+        body: JSON.stringify(payload),
       });
       const data = await res.json();
       if (!data.success) {
         setErrorMsg(data.message || 'রেজিস্ট্রেশন ব্যর্থ হয়েছে।');
         return;
       }
-      onSuccess(data.token, data.user, 'স্বাগতম! আপনার শিক্ষার্থী অ্যাকাউন্ট তৈরি হয়েছে।');
+      if (data.user && auth.currentUser?.emailVerified) {
+        await syncUserProfileDirectToCloud(data.user);
+      }
+      onSuccess(
+        data.token,
+        data.user,
+        data.message || (registerRole === 'Teacher' ? 'স্বাগতম! আপনার টিচার অ্যাকাউন্ট তৈরি হয়েছে।' : 'স্বাগতম! আপনার শিক্ষার্থী অ্যাকাউন্ট তৈরি হয়েছে।')
+      );
     } catch {
       setErrorMsg('সার্ভারের সাথে সংযোগ করা যায়নি।');
     } finally {
@@ -365,6 +499,30 @@ export const AuthModal: React.FC<AuthModalProps> = ({
                     ইমেইল ও পাসওয়ার্ড
                   </button>
                 </div>
+
+                {loginMethod === 'google' && !requireAdminPass && !requireAdminClaim && (
+                  <div className="space-y-3">
+                    <button
+                      type="button"
+                      disabled={submitting}
+                      onClick={handleGooglePopupSignIn}
+                      className="w-full py-3 px-4 rounded-xl bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 hover:border-sky-500 text-slate-900 dark:text-white text-xs sm:text-sm font-bold flex items-center justify-center gap-2.5 shadow-sm transition disabled:opacity-60"
+                    >
+                      <svg className="w-4 h-4 shrink-0" viewBox="0 0 24 24">
+                        <path fill="#4285F4" d="M23.745 12.27c0-.79-.07-1.54-.19-2.27H12v4.51h6.6c-.29 1.52-1.14 2.82-2.4 3.68v3.05h3.88c2.27-2.09 3.665-5.17 3.665-8.97z" />
+                        <path fill="#34A853" d="M12 24c3.24 0 5.95-1.08 7.93-2.91l-3.88-3.05c-1.08.72-2.45 1.16-4.05 1.16-3.12 0-5.77-2.11-6.72-4.96H1.29v3.14C3.26 21.3 7.31 24 12 24z" />
+                        <path fill="#FBBC05" d="M5.28 14.24c-.24-.72-.38-1.49-.38-2.24s.14-1.52.38-2.24V6.62H1.29C.47 8.24 0 10.06 0 12s.47 3.76 1.29 5.38l3.99-3.14z" />
+                        <path fill="#EA4335" d="M12 4.75c1.77 0 3.35.61 4.6 1.8l3.42-3.42C17.95 1.19 15.24 0 12 0 7.31 0 3.26 2.7 1.29 6.62l3.99 3.14c.95-2.85 3.6-4.96 6.72-4.96z" />
+                      </svg>
+                      <span>{submitting ? 'Google যাচাই হচ্ছে...' : 'Google অ্যাকাউন্ট দিয়ে সরাসরি লগইন করুন'}</span>
+                    </button>
+                    <div className="flex items-center gap-2 text-[11px] text-slate-400">
+                      <span className="flex-1 h-px bg-slate-200 dark:bg-slate-800" />
+                      <span>অথবা Gmail লিখে এগিয়ে যান</span>
+                      <span className="flex-1 h-px bg-slate-200 dark:bg-slate-800" />
+                    </div>
+                  </div>
+                )}
 
                 <div>
                   <label className="block text-xs font-semibold text-slate-600 dark:text-slate-300 mb-1.5">
@@ -572,187 +730,434 @@ export const AuthModal: React.FC<AuthModalProps> = ({
               </form>
             )}
 
-            {/* REGISTRATION TAB */}
+            {/* REGISTRATION TAB (DUAL SYSTEM: STUDENT SIGN UP & TEACHER SIGN UP) */}
             {tab === 'register' && (
-              <form onSubmit={submitRegister} className="space-y-4">
-                <div className="flex items-center gap-4">
-                  <div className="w-16 h-16 rounded-2xl bg-slate-100 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 overflow-hidden flex items-center justify-center shrink-0">
-                    {regForm.avatar ? (
-                      <img src={regForm.avatar} alt="Preview" className="w-full h-full object-cover" />
-                    ) : (
-                      <UserPlus className="w-6 h-6 text-slate-400" />
-                    )}
-                  </div>
-                  <label className="flex-1 cursor-pointer px-4 py-2.5 rounded-xl border border-dashed border-slate-300 dark:border-slate-700 hover:border-sky-500 transition flex items-center gap-2 text-xs font-semibold text-slate-600 dark:text-slate-300">
-                    <Upload className="w-4 h-4 text-sky-500" />
-                    <span>মোবাইল থেকে প্রোফাইল ছবি আপলোড করুন</span>
-                    <input type="file" accept="image/*" onChange={handleAvatarUpload} className="hidden" />
-                  </label>
+              <div className="space-y-5">
+                {/* Separate Student vs Teacher Sign Up Switcher */}
+                <div className="grid grid-cols-2 gap-2 p-1.5 rounded-2xl bg-slate-100 dark:bg-slate-950 border border-slate-200 dark:border-slate-800">
+                  <button
+                    type="button"
+                    onClick={() => { setRegisterRole('Student'); setErrorMsg(''); }}
+                    className={`py-2.5 px-3 rounded-xl text-xs font-extrabold flex items-center justify-center gap-2 transition min-h-[42px] ${
+                      registerRole === 'Student'
+                        ? 'bg-sky-600 text-white shadow-sm'
+                        : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
+                    }`}
+                  >
+                    <UserPlus className="w-4 h-4 shrink-0" />
+                    <span>স্টুডেন্ট সাইন আপ</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => { setRegisterRole('Teacher'); setErrorMsg(''); }}
+                    className={`py-2.5 px-3 rounded-xl text-xs font-extrabold flex items-center justify-center gap-2 transition min-h-[42px] ${
+                      registerRole === 'Teacher'
+                        ? 'bg-indigo-600 text-white shadow-sm'
+                        : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
+                    }`}
+                  >
+                    <GraduationCap className="w-4 h-4 shrink-0" />
+                    <span>টিচার সাইন আপ</span>
+                  </button>
                 </div>
 
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                  <div>
-                    <label className="block text-xs font-semibold text-slate-600 dark:text-slate-300 mb-1">পূর্ণ নাম *</label>
-                    <input
-                      type="text"
-                      required
-                      value={regForm.name}
-                      onChange={(e) => setRegForm({ ...regForm, name: e.target.value })}
-                      placeholder="আপনার পূর্ণ নাম"
-                      className="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-white text-sm"
-                    />
-                  </div>
-                  <div>
-                    <label className="block text-xs font-semibold text-slate-600 dark:text-slate-300 mb-1">ইমেইল / জিমেইল *</label>
-                    <input
-                      type="email"
-                      required
-                      value={regForm.email}
-                      onChange={(e) => setRegForm({ ...regForm, email: e.target.value })}
-                      placeholder="student@gmail.com"
-                      className="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-white text-sm"
-                    />
-                  </div>
-                  <div>
-                    <label className="block text-xs font-semibold text-slate-600 dark:text-slate-300 mb-1">মোবাইল নম্বর *</label>
-                    <input
-                      type="tel"
-                      required
-                      value={regForm.mobile}
-                      onChange={(e) => setRegForm({ ...regForm, mobile: e.target.value })}
-                      placeholder="01XXXXXXXXX"
-                      className="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-white text-sm"
-                    />
-                  </div>
-                  <div>
-                    <label className="block text-xs font-semibold text-slate-600 dark:text-slate-300 mb-1">পাসওয়ার্ড *</label>
-                    <input
-                      type="password"
-                      required
-                      minLength={6}
-                      value={regForm.password}
-                      onChange={(e) => setRegForm({ ...regForm, password: e.target.value })}
-                      placeholder="কমপক্ষে ৬ অক্ষর"
-                      className="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-white text-sm"
-                    />
-                  </div>
-                  <div>
-                    <label className="block text-xs font-semibold text-slate-600 dark:text-slate-300 mb-1">পিতার নাম</label>
-                    <input
-                      type="text"
-                      value={regForm.fatherName}
-                      onChange={(e) => setRegForm({ ...regForm, fatherName: e.target.value })}
-                      placeholder="পিতার নাম"
-                      className="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-white text-sm"
-                    />
-                  </div>
-                  <div>
-                    <label className="block text-xs font-semibold text-slate-600 dark:text-slate-300 mb-1">মাতার নাম</label>
-                    <input
-                      type="text"
-                      value={regForm.motherName}
-                      onChange={(e) => setRegForm({ ...regForm, motherName: e.target.value })}
-                      placeholder="মাতার নাম"
-                      className="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-white text-sm"
-                    />
-                  </div>
-                  <div>
-                    <label className="block text-xs font-semibold text-slate-600 dark:text-slate-300 mb-1">শিক্ষাপ্রতিষ্ঠান *</label>
-                    <input
-                      type="text"
-                      required
-                      value={regForm.institution}
-                      onChange={(e) => setRegForm({ ...regForm, institution: e.target.value })}
-                      placeholder="স্কুল / কলেজ / মাদ্রাসা"
-                      className="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-white text-sm"
-                    />
-                  </div>
-                  <div>
-                    <label className="block text-xs font-semibold text-slate-600 dark:text-slate-300 mb-1">ক্লাস / একাডেমিক স্তর</label>
-                    <input
-                      type="text"
-                      value={regForm.classLevel}
-                      onChange={(e) => setRegForm({ ...regForm, classLevel: e.target.value })}
-                      placeholder="SSC / HSC / Alim"
-                      className="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-white text-sm"
-                    />
-                  </div>
-                  <div>
-                    <label className="block text-xs font-semibold text-slate-600 dark:text-slate-300 mb-1">বিভাগ</label>
-                    <select
-                      value={regForm.department}
-                      onChange={(e) => setRegForm({ ...regForm, department: e.target.value as any })}
-                      className="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-white text-sm"
-                    >
-                      <option value="Science">বিজ্ঞান (Science)</option>
-                      <option value="Arts">মানবিক (Arts / Humanities)</option>
-                      <option value="Commerce">ব্যবসায় শিক্ষা (Commerce)</option>
-                      <option value="Humanities">অন্যান্য</option>
-                    </select>
-                  </div>
-                  <div>
-                    <label className="block text-xs font-semibold text-slate-600 dark:text-slate-300 mb-1">শিক্ষা বোর্ড ও সেশন</label>
-                    <div className="flex gap-2">
-                      <input
-                        type="text"
-                        value={regForm.board}
-                        onChange={(e) => setRegForm({ ...regForm, board: e.target.value })}
-                        placeholder="Dhaka"
-                        className="w-1/2 px-3 py-2.5 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-white text-sm"
-                      />
-                      <input
-                        type="text"
-                        value={regForm.session}
-                        onChange={(e) => setRegForm({ ...regForm, session: e.target.value })}
-                        placeholder="2026"
-                        className="w-1/2 px-3 py-2.5 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-white text-sm"
-                      />
+                {registerRole === 'Student' ? (
+                  <form onSubmit={submitRegister} className="space-y-4">
+                    <div className="space-y-2.5">
+                      <div className="flex items-center gap-4">
+                        <div className="w-16 h-16 rounded-2xl bg-slate-100 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 overflow-hidden flex items-center justify-center shrink-0">
+                          {regForm.avatar ? (
+                            <img src={regForm.avatar} alt="Preview" className="w-full h-full object-cover" />
+                          ) : (
+                            <UserPlus className="w-6 h-6 text-slate-400" />
+                          )}
+                        </div>
+                        <div className="flex-1 flex flex-col sm:flex-row gap-2">
+                          <label className="flex-1 cursor-pointer px-3.5 py-2.5 rounded-xl border border-dashed border-slate-300 dark:border-slate-700 hover:border-sky-500 transition flex items-center justify-center gap-2 text-xs font-semibold text-slate-600 dark:text-slate-300">
+                            <Upload className="w-4 h-4 text-sky-500 shrink-0" />
+                            <span>ছবি আপলোড করুন</span>
+                            <input type="file" accept="image/*" onChange={handleAvatarUpload} className="hidden" />
+                          </label>
+                          <button
+                            type="button"
+                            onClick={() => setAvatarModalOpen(true)}
+                            className="flex-1 px-3.5 py-2.5 rounded-xl bg-amber-500 hover:bg-amber-600 text-slate-950 transition flex items-center justify-center gap-1.5 text-xs font-extrabold"
+                          >
+                            <Sparkles className="w-4 h-4 shrink-0" />
+                            <span>ক্যারেক্টার তৈরি করুন</span>
+                          </button>
+                        </div>
+                      </div>
+                      {regForm.coverPhoto && (
+                        <div className="rounded-xl overflow-hidden border border-slate-200 dark:border-slate-800 h-20">
+                          <img src={regForm.coverPhoto} alt="Cover Preview" className="w-full h-full object-cover" />
+                        </div>
+                      )}
                     </div>
-                  </div>
-                  <div>
-                    <label className="block text-xs font-semibold text-slate-600 dark:text-slate-300 mb-1">ঠিকানা (ঐচ্ছিক)</label>
-                    <input
-                      type="text"
-                      value={regForm.address}
-                      onChange={(e) => setRegForm({ ...regForm, address: e.target.value })}
-                      placeholder="জেলা / থানা / এলাকা"
-                      className="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-white text-sm"
-                    />
-                  </div>
-                  <div>
-                    <label className="block text-xs font-semibold text-slate-600 dark:text-slate-300 mb-1">ভবিষ্যৎ স্বপ্ন / লক্ষ্য (ঐচ্ছিক)</label>
-                    <input
-                      type="text"
-                      value={regForm.dreams}
-                      onChange={(e) => setRegForm({ ...regForm, dreams: e.target.value })}
-                      placeholder="ডাক্তার / ইঞ্জিনিয়ার / শিক্ষক"
-                      className="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-white text-sm"
-                    />
-                  </div>
-                </div>
 
-                <label className="flex items-start gap-2.5 text-xs text-slate-600 dark:text-slate-400 cursor-pointer pt-1">
-                  <input
-                    type="checkbox"
-                    checked={regForm.guardianConsent}
-                    onChange={(e) => setRegForm({ ...regForm, guardianConsent: e.target.checked })}
-                    className="mt-0.5 rounded border-slate-300"
-                  />
-                  <span>অভিভাবকের সম্মতিতে প্রোফাইল ছবি ও একাডেমিক অর্জন আমাদের স্টুডেন্ট কমিউনিটিতে প্রদর্শনের অনুমতি দিচ্ছি।</span>
-                </label>
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                      <div>
+                        <label className="block text-xs font-semibold text-slate-600 dark:text-slate-300 mb-1">পূর্ণ নাম *</label>
+                        <input
+                          type="text"
+                          required
+                          value={regForm.name}
+                          onChange={(e) => setRegForm({ ...regForm, name: e.target.value })}
+                          placeholder="আপনার পূর্ণ নাম"
+                          className="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-white text-sm"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-xs font-semibold text-slate-600 dark:text-slate-300 mb-1">ইমেইল / জিমেইল *</label>
+                        <input
+                          type="email"
+                          required
+                          value={regForm.email}
+                          onChange={(e) => setRegForm({ ...regForm, email: e.target.value })}
+                          placeholder="student@gmail.com"
+                          className="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-white text-sm"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-xs font-semibold text-slate-600 dark:text-slate-300 mb-1">মোবাইল নম্বর *</label>
+                        <input
+                          type="tel"
+                          required
+                          value={regForm.mobile}
+                          onChange={(e) => setRegForm({ ...regForm, mobile: e.target.value })}
+                          placeholder="01XXXXXXXXX"
+                          className="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-white text-sm"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-xs font-semibold text-slate-600 dark:text-slate-300 mb-1">পাসওয়ার্ড *</label>
+                        <input
+                          type="password"
+                          required
+                          minLength={6}
+                          value={regForm.password}
+                          onChange={(e) => setRegForm({ ...regForm, password: e.target.value })}
+                          placeholder="কমপক্ষে ৬ অক্ষর"
+                          className="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-white text-sm"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-xs font-semibold text-slate-600 dark:text-slate-300 mb-1">পিতার নাম</label>
+                        <input
+                          type="text"
+                          value={regForm.fatherName}
+                          onChange={(e) => setRegForm({ ...regForm, fatherName: e.target.value })}
+                          placeholder="পিতার নাম"
+                          className="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-white text-sm"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-xs font-semibold text-slate-600 dark:text-slate-300 mb-1">মাতার নাম</label>
+                        <input
+                          type="text"
+                          value={regForm.motherName}
+                          onChange={(e) => setRegForm({ ...regForm, motherName: e.target.value })}
+                          placeholder="মাতার নাম"
+                          className="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-white text-sm"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-xs font-semibold text-slate-600 dark:text-slate-300 mb-1">শিক্ষাপ্রতিষ্ঠান *</label>
+                        <input
+                          type="text"
+                          required
+                          value={regForm.institution}
+                          onChange={(e) => setRegForm({ ...regForm, institution: e.target.value })}
+                          placeholder="স্কুল / কলেজ / মাদ্রাসা"
+                          className="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-white text-sm"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-xs font-semibold text-slate-600 dark:text-slate-300 mb-1">ক্লাস / একাডেমিক স্তর</label>
+                        <input
+                          type="text"
+                          value={regForm.classLevel}
+                          onChange={(e) => setRegForm({ ...regForm, classLevel: e.target.value })}
+                          placeholder="SSC / HSC / Alim"
+                          className="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-white text-sm"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-xs font-semibold text-slate-600 dark:text-slate-300 mb-1">বিভাগ</label>
+                        <select
+                          value={regForm.department}
+                          onChange={(e) => setRegForm({ ...regForm, department: e.target.value as any })}
+                          className="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-white text-sm"
+                        >
+                          <option value="Science">বিজ্ঞান (Science)</option>
+                          <option value="Arts">মানবিক (Arts / Humanities)</option>
+                          <option value="Commerce">ব্যবসায় শিক্ষা (Commerce)</option>
+                          <option value="Humanities">অন্যান্য</option>
+                        </select>
+                      </div>
+                      <div>
+                        <label className="block text-xs font-semibold text-slate-600 dark:text-slate-300 mb-1">শিক্ষা বোর্ড ও সেশন</label>
+                        <div className="flex gap-2">
+                          <input
+                            type="text"
+                            value={regForm.board}
+                            onChange={(e) => setRegForm({ ...regForm, board: e.target.value })}
+                            placeholder="Dhaka"
+                            className="w-1/2 px-3 py-2.5 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-white text-sm"
+                          />
+                          <input
+                            type="text"
+                            value={regForm.session}
+                            onChange={(e) => setRegForm({ ...regForm, session: e.target.value })}
+                            placeholder="2026"
+                            className="w-1/2 px-3 py-2.5 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-white text-sm"
+                          />
+                        </div>
+                      </div>
+                      <div>
+                        <label className="block text-xs font-semibold text-slate-600 dark:text-slate-300 mb-1">ঠিকানা (ঐচ্ছিক)</label>
+                        <input
+                          type="text"
+                          value={regForm.address}
+                          onChange={(e) => setRegForm({ ...regForm, address: e.target.value })}
+                          placeholder="জেলা / থানা / এলাকা"
+                          className="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-white text-sm"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-xs font-semibold text-slate-600 dark:text-slate-300 mb-1">ভবিষ্যৎ স্বপ্ন / লক্ষ্য (ঐচ্ছিক)</label>
+                        <input
+                          type="text"
+                          value={regForm.dreams}
+                          onChange={(e) => setRegForm({ ...regForm, dreams: e.target.value })}
+                          placeholder="ডাক্তার / ইঞ্জিনিয়ার / শিক্ষক"
+                          className="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-white text-sm"
+                        />
+                      </div>
+                    </div>
 
-                <button
-                  type="submit"
-                  disabled={submitting}
-                  className="w-full py-3.5 px-6 rounded-xl bg-sky-600 hover:bg-sky-700 text-white font-bold text-sm shadow-lg shadow-sky-600/20 transition flex items-center justify-center gap-2"
-                >
-                  <Lock className="w-4 h-4" />
-                  <span>{submitting ? 'অ্যাকাউন্ট তৈরি হচ্ছে...' : 'রেজিস্ট্রেশন সম্পন্ন করুন'}</span>
-                </button>
-              </form>
+                    <label className="flex items-start gap-2.5 text-xs text-slate-600 dark:text-slate-400 cursor-pointer pt-1">
+                      <input
+                        type="checkbox"
+                        checked={regForm.guardianConsent}
+                        onChange={(e) => setRegForm({ ...regForm, guardianConsent: e.target.checked })}
+                        className="mt-0.5 rounded border-slate-300"
+                      />
+                      <span>অভিভাবকের সম্মতিতে প্রোফাইল ছবি ও একাডেমিক অর্জন আমাদের স্টুডেন্ট কমিউনিটিতে প্রদর্শনের অনুমতি দিচ্ছি।</span>
+                    </label>
+
+                    <button
+                      type="submit"
+                      disabled={submitting}
+                      className="w-full py-3.5 px-6 rounded-xl bg-sky-600 hover:bg-sky-700 text-white font-bold text-sm shadow-lg shadow-sky-600/20 transition flex items-center justify-center gap-2"
+                    >
+                      <Lock className="w-4 h-4" />
+                      <span>{submitting ? 'অ্যাকাউন্ট তৈরি হচ্ছে...' : 'স্টুডেন্ট রেজিস্ট্রেশন সম্পন্ন করুন'}</span>
+                    </button>
+                  </form>
+                ) : (
+                  <form onSubmit={submitRegister} className="space-y-4">
+                    {/* Optional Teacher Avatar Upload */}
+                    <div className="flex items-center gap-4">
+                      <div className="w-16 h-16 rounded-2xl bg-indigo-500/10 border border-indigo-500/30 overflow-hidden flex items-center justify-center shrink-0">
+                        {teacherForm.avatar ? (
+                          <img src={teacherForm.avatar} alt="Teacher Preview" className="w-full h-full object-cover" />
+                        ) : (
+                          <GraduationCap className="w-7 h-7 text-indigo-500" />
+                        )}
+                      </div>
+                      <label className="flex-1 cursor-pointer px-4 py-3 rounded-xl border border-dashed border-slate-300 dark:border-slate-700 hover:border-indigo-500 transition flex items-center justify-center gap-2 text-xs font-semibold text-slate-600 dark:text-slate-300">
+                        <Upload className="w-4 h-4 text-indigo-500 shrink-0" />
+                        <span>টিচারের প্রোফাইল ছবি আপলোড করুন (ঐচ্ছিক)</span>
+                        <input type="file" accept="image/*" onChange={handleTeacherAvatarUpload} className="hidden" />
+                      </label>
+                    </div>
+
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                      <div>
+                        <label className="block text-xs font-semibold text-slate-600 dark:text-slate-300 mb-1">টিচারের নাম *</label>
+                        <input
+                          type="text"
+                          required
+                          value={teacherForm.name}
+                          onChange={(e) => setTeacherForm({ ...teacherForm, name: e.target.value })}
+                          placeholder="টিচারের পূর্ণ নাম"
+                          className="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-white text-sm"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-xs font-semibold text-slate-600 dark:text-slate-300 mb-1">টিচারের পিতার নাম *</label>
+                        <input
+                          type="text"
+                          required
+                          value={teacherForm.fatherName}
+                          onChange={(e) => setTeacherForm({ ...teacherForm, fatherName: e.target.value })}
+                          placeholder="পিতার পূর্ণ নাম"
+                          className="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-white text-sm"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-xs font-semibold text-slate-600 dark:text-slate-300 mb-1">টিচারের মোবাইল নম্বর *</label>
+                        <input
+                          type="tel"
+                          required
+                          value={teacherForm.mobile}
+                          onChange={(e) => setTeacherForm({ ...teacherForm, mobile: e.target.value })}
+                          placeholder="01XXXXXXXXX"
+                          className="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-white text-sm"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-xs font-semibold text-slate-600 dark:text-slate-300 mb-1">টিচারের জিমেইল নম্বর / ইমেইল *</label>
+                        <input
+                          type="email"
+                          required
+                          value={teacherForm.email}
+                          onChange={(e) => setTeacherForm({ ...teacherForm, email: e.target.value })}
+                          placeholder="teacher@gmail.com"
+                          className="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-white text-sm"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-xs font-semibold text-slate-600 dark:text-slate-300 mb-1">পাসওয়ার্ড *</label>
+                        <input
+                          type="password"
+                          required
+                          minLength={6}
+                          value={teacherForm.password}
+                          onChange={(e) => setTeacherForm({ ...teacherForm, password: e.target.value })}
+                          placeholder="কমপক্ষে ৬ অক্ষর"
+                          className="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-white text-sm"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-xs font-semibold text-slate-600 dark:text-slate-300 mb-1">পদবি / প্রতিষ্ঠান (ঐচ্ছিক)</label>
+                        <input
+                          type="text"
+                          value={teacherForm.institution}
+                          onChange={(e) => setTeacherForm({ ...teacherForm, institution: e.target.value })}
+                          placeholder="স্কুল / কলেজ / কোচিং"
+                          className="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-white text-sm"
+                        />
+                      </div>
+                    </div>
+
+                    {/* Multi-Subject Picker ("টিচার কী পড়ান — একের অধিক সাবজেক্ট") */}
+                    <div className="p-4 rounded-2xl border border-indigo-500/30 bg-indigo-500/5 space-y-3">
+                      <div className="flex items-center justify-between gap-2">
+                        <label className="text-xs font-extrabold text-indigo-700 dark:text-indigo-300">
+                          টিচার কী পড়ান * (একের অধিক সাবজেক্ট যোগ করতে পারবেন)
+                        </label>
+                        <span className="text-[11px] font-bold text-slate-500 tabular-nums">
+                          {teacherSubjects.length} টি যুক্ত
+                        </span>
+                      </div>
+
+                      <div className="flex gap-2">
+                        <input
+                          type="text"
+                          value={subjectDraft}
+                          onChange={(e) => setSubjectDraft(e.target.value)}
+                          onKeyDown={(e) => {
+                            if (e.key === 'Enter') {
+                              e.preventDefault();
+                              addTeacherSubject();
+                            }
+                          }}
+                          placeholder="বিষয়ের নাম লিখুন (যেমন: গণিত, পদার্থবিজ্ঞান)..."
+                          className="flex-1 px-3.5 py-2.5 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-950 text-slate-900 dark:text-white text-sm"
+                        />
+                        <button
+                          type="button"
+                          onClick={() => addTeacherSubject()}
+                          className="px-4 py-2.5 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-bold inline-flex items-center gap-1 shrink-0 min-h-[42px]"
+                        >
+                          <Plus className="w-4 h-4" /> যোগ করুন
+                        </button>
+                      </div>
+
+                      {/* Quick Subject Selector */}
+                      <div className="space-y-1.5">
+                        <p className="text-[11px] font-semibold text-slate-500">অথবা তালিকা থেকে একাধিক সাবজেক্টে ক্লিক করুন:</p>
+                        <div className="flex flex-wrap gap-1.5">
+                          {QUICK_TEACHER_SUBJECTS.map((subj) => {
+                            const selected = teacherSubjects.includes(subj);
+                            return (
+                              <button
+                                key={subj}
+                                type="button"
+                                onClick={() =>
+                                  selected ? removeTeacherSubject(subj) : addTeacherSubject(subj)
+                                }
+                                className={`px-2.5 py-1.5 rounded-lg text-[11px] font-bold border transition ${
+                                  selected
+                                    ? 'border-indigo-500 bg-indigo-600 text-white'
+                                    : 'border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-300 hover:border-indigo-400'
+                                }`}
+                              >
+                                {selected ? `✓ ${subj}` : `+ ${subj}`}
+                              </button>
+                            );
+                          })}
+                        </div>
+                      </div>
+
+                      {teacherSubjects.length > 0 && (
+                        <div className="pt-2 border-t border-indigo-500/20 space-y-1.5">
+                          <p className="text-[11px] font-bold text-slate-600 dark:text-slate-300">সংরক্ষিত সাবজেক্টসমূহ:</p>
+                          <div className="flex flex-wrap gap-1.5">
+                            {teacherSubjects.map((s) => (
+                              <span
+                                key={s}
+                                className="px-2.5 py-1 rounded-lg bg-indigo-600/15 border border-indigo-500/30 text-indigo-700 dark:text-indigo-300 text-xs font-bold inline-flex items-center gap-1.5"
+                              >
+                                <span>{s}</span>
+                                <button
+                                  type="button"
+                                  onClick={() => removeTeacherSubject(s)}
+                                  className="hover:text-rose-500"
+                                  aria-label={`${s} সরান`}
+                                >
+                                  <X className="w-3.5 h-3.5" />
+                                </button>
+                              </span>
+                            ))}
+                          </div>
+                        </div>
+                      )}
+                    </div>
+
+                    <button
+                      type="submit"
+                      disabled={submitting}
+                      className="w-full py-3.5 px-6 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white font-bold text-sm shadow-lg shadow-indigo-600/20 transition flex items-center justify-center gap-2"
+                    >
+                      <GraduationCap className="w-4 h-4" />
+                      <span>{submitting ? 'টিচার অ্যাকাউন্ট তৈরি হচ্ছে...' : 'টিচার রেজিস্ট্রেশন সম্পন্ন করুন'}</span>
+                    </button>
+                  </form>
+                )}
+              </div>
             )}
           </div>
         </motion.div>
+
+        <CharacterAvatarModal
+          open={avatarModalOpen}
+          studentName={regForm.name || 'শিক্ষার্থী'}
+          classLevel={regForm.classLevel}
+          institution={regForm.institution}
+          dream={regForm.dreams}
+          onClose={() => setAvatarModalOpen(false)}
+          onApply={({ avatar, coverPhoto }) => {
+            setRegForm((prev) => ({
+              ...prev,
+              ...(avatar ? { avatar } : {}),
+              ...(coverPhoto ? { coverPhoto } : {}),
+            }));
+            setAvatarModalOpen(false);
+          }}
+        />
       </motion.div>
     </AnimatePresence>
   );

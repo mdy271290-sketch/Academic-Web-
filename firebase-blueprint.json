@@ -1,0 +1,610 @@
+{
+  "entities": {
+    "AdminRecord": {
+      "title": "AdminRecord",
+      "description": "Authorized platform administrator entry.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "email": { "type": "string", "maxLength": 200 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "email", "createdAt"]
+    },
+    "AcademySettings": {
+      "title": "AcademySettings",
+      "description": "Public branding, contact, payment numbers, external book app URL, and featured entertainment config.",
+      "type": "object",
+      "properties": {
+        "name": { "type": "string", "minLength": 1, "maxLength": 160 },
+        "tagline": { "type": "string", "maxLength": 240 },
+        "logo": { "type": "string", "maxLength": 750000 },
+        "heroCover": { "type": "string", "maxLength": 750000 },
+        "hotline": { "type": "string", "maxLength": 60 },
+        "supportEmail": { "type": "string", "maxLength": 160 },
+        "mainAddress": { "type": "string", "maxLength": 400 },
+        "aboutText": { "type": "string", "maxLength": 2000 },
+        "paymentBkash": { "type": "string", "maxLength": 80 },
+        "paymentNagad": { "type": "string", "maxLength": 80 },
+        "paymentRocket": { "type": "string", "maxLength": 80 },
+        "paymentBank": { "type": "string", "maxLength": 300 },
+        "bookAppUrl": { "type": "string", "maxLength": 1000 },
+        "maleTeacherAvatar": { "type": "string", "maxLength": 750000 },
+        "femaleTeacherAvatar": { "type": "string", "maxLength": 750000 },
+        "featuredHeroMode": { "type": "string", "enum": ["default", "video", "series"] },
+        "featuredHeroVideoId": { "type": "string", "maxLength": 128 },
+        "featuredHeroSeriesId": { "type": "string", "maxLength": 128 },
+        "featuredHeadline": { "type": "string", "maxLength": 240 },
+        "featuredSubtitle": { "type": "string", "maxLength": 500 },
+        "featuredBackdropUrl": { "type": "string", "maxLength": 750000 },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["name", "updatedAt"]
+    },
+    "Course": {
+      "title": "Course",
+      "description": "Academy course published by Admin or approved Teacher.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "title": { "type": "string", "minLength": 1, "maxLength": 240 },
+        "category": { "type": "string", "maxLength": 80 },
+        "instructor": { "type": "string", "maxLength": 160 },
+        "instructorId": { "type": "string", "maxLength": 128 },
+        "thumbnail": { "type": "string", "maxLength": 750000 },
+        "price": { "type": "number" },
+        "originalPrice": { "type": "number" },
+        "lessonsCount": { "type": "number" },
+        "duration": { "type": "string", "maxLength": 80 },
+        "description": { "type": "string", "maxLength": 5000 },
+        "status": { "type": "string", "enum": ["Published", "Pending Approval", "Rejected"] },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "title", "category", "status", "createdAt", "updatedAt"]
+    },
+    "AcademicBook": {
+      "title": "AcademicBook",
+      "description": "Academic textbook, e-book, PDF or hardcover catalog entry.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "title": { "type": "string", "minLength": 1, "maxLength": 240 },
+        "author": { "type": "string", "maxLength": 160 },
+        "publisher": { "type": "string", "maxLength": 160 },
+        "subject": { "type": "string", "maxLength": 120 },
+        "class": { "type": "string", "maxLength": 80 },
+        "sector": { "type": "string", "maxLength": 80 },
+        "price": { "type": "number" },
+        "isFree": { "type": "boolean" },
+        "cover": { "type": "string", "maxLength": 750000 },
+        "pdfData": { "type": "string", "maxLength": 750000 },
+        "description": { "type": "string", "maxLength": 5000 },
+        "status": { "type": "string", "enum": ["Published", "Pending Approval", "Rejected"] },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "title", "author", "status", "createdAt", "updatedAt"]
+    },
+    "ReaderBook": {
+      "title": "ReaderBook",
+      "description": "Book in the Outside Academic Reading digital reader app.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "title": { "type": "string", "minLength": 1, "maxLength": 240 },
+        "author": { "type": "string", "minLength": 1, "maxLength": 160 },
+        "publisher": { "type": "string", "maxLength": 160 },
+        "category": { "type": "string", "maxLength": 80 },
+        "type": { "type": "string", "maxLength": 80 },
+        "cover": { "type": "string", "maxLength": 750000 },
+        "description": { "type": "string", "maxLength": 4000 },
+        "content": { "type": "string", "maxLength": 150000 },
+        "externalUrl": { "type": "string", "maxLength": 1000 },
+        "downloads": { "type": "number" },
+        "addedBy": { "type": "string", "maxLength": 160 },
+        "status": { "type": "string", "enum": ["Published", "Hidden"] },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "title", "author", "status", "createdAt", "updatedAt"]
+    },
+    "VideoClass": {
+      "title": "VideoClass",
+      "description": "Important YouTube video lecture entry.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "title": { "type": "string", "minLength": 1, "maxLength": 240 },
+        "youtubeUrl": { "type": "string", "minLength": 5, "maxLength": 500 },
+        "videoId": { "type": "string", "minLength": 4, "maxLength": 40 },
+        "thumbnail": { "type": "string", "maxLength": 750000 },
+        "subject": { "type": "string", "maxLength": 120 },
+        "instructor": { "type": "string", "maxLength": 160 },
+        "description": { "type": "string", "maxLength": 3000 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "title", "youtubeUrl", "videoId", "createdAt", "updatedAt"]
+    },
+    "ClothProduct": {
+      "title": "ClothProduct",
+      "description": "Apparel product in the academy Cloth Store.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "name": { "type": "string", "minLength": 1, "maxLength": 200 },
+        "category": { "type": "string", "maxLength": 80 },
+        "price": { "type": "number" },
+        "originalPrice": { "type": "number" },
+        "sizes": { "type": "array" },
+        "color": { "type": "string", "maxLength": 80 },
+        "image": { "type": "string", "maxLength": 750000 },
+        "description": { "type": "string", "maxLength": 3000 },
+        "inStock": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "name", "category", "price", "inStock", "createdAt", "updatedAt"]
+    },
+    "Resource": {
+      "title": "Resource",
+      "description": "Free educational note, suggestion, or PDF resource.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "title": { "type": "string", "minLength": 1, "maxLength": 240 },
+        "category": { "type": "string", "maxLength": 80 },
+        "class": { "type": "string", "maxLength": 80 },
+        "size": { "type": "string", "maxLength": 40 },
+        "content": { "type": "string", "maxLength": 40000 },
+        "fileData": { "type": "string", "maxLength": 750000 },
+        "downloads": { "type": "number" },
+        "date": { "type": "string", "maxLength": 40 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "title", "category", "date", "createdAt", "updatedAt"]
+    },
+    "OfflineBranch": {
+      "title": "OfflineBranch",
+      "description": "Physical coaching campus branch information.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "name": { "type": "string", "minLength": 1, "maxLength": 160 },
+        "address": { "type": "string", "minLength": 1, "maxLength": 400 },
+        "phone": { "type": "string", "maxLength": 60 },
+        "rooms": { "type": "string", "maxLength": 240 },
+        "notice": { "type": "string", "maxLength": 500 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "name", "address", "createdAt", "updatedAt"]
+    },
+    "OfflineBatch": {
+      "title": "OfflineBatch",
+      "description": "Scheduled offline coaching batch.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "name": { "type": "string", "minLength": 1, "maxLength": 160 },
+        "branch": { "type": "string", "maxLength": 160 },
+        "room": { "type": "string", "maxLength": 80 },
+        "instructor": { "type": "string", "maxLength": 160 },
+        "schedule": { "type": "string", "maxLength": 160 },
+        "capacity": { "type": "number" },
+        "enrolled": { "type": "number" },
+        "monthlyFee": { "type": "number" },
+        "status": { "type": "string", "maxLength": 40 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "name", "monthlyFee", "status", "createdAt", "updatedAt"]
+    },
+    "Exam": {
+      "title": "Exam",
+      "description": "Public MCQ exam questions without answer keys.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "title": { "type": "string", "minLength": 1, "maxLength": 240 },
+        "subject": { "type": "string", "maxLength": 120 },
+        "totalMarks": { "type": "number" },
+        "durationMinutes": { "type": "number" },
+        "questions": { "type": "array" },
+        "createdBy": { "type": "string", "maxLength": 160 },
+        "status": { "type": "string", "maxLength": 40 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "title", "subject", "status", "createdAt", "updatedAt"]
+    },
+    "ExamAnswerKey": {
+      "title": "ExamAnswerKey",
+      "description": "Private admin-only answer key map for MCQ exams.",
+      "type": "object",
+      "properties": {
+        "examId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "answers": { "type": "array" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["examId", "answers", "updatedAt"]
+    },
+    "Post": {
+      "title": "Post",
+      "description": "Published educational article or blog post.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "title": { "type": "string", "minLength": 1, "maxLength": 240 },
+        "type": { "type": "string", "enum": ["Article", "Blog"] },
+        "category": { "type": "string", "maxLength": 100 },
+        "content": { "type": "string", "minLength": 1, "maxLength": 60000 },
+        "summary": { "type": "string", "maxLength": 1500 },
+        "thumbnail": { "type": "string", "maxLength": 750000 },
+        "tags": { "type": "array" },
+        "author": { "type": "string", "maxLength": 160 },
+        "authorId": { "type": "string", "maxLength": 128 },
+        "ownerUid": { "type": "string", "maxLength": 128 },
+        "authorRole": { "type": "string", "maxLength": 40 },
+        "authorAvatar": { "type": "string", "maxLength": 120000 },
+        "date": { "type": "string", "maxLength": 40 },
+        "status": { "type": "string", "enum": ["Published", "Hidden"] },
+        "reads": { "type": "number" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "title", "type", "content", "ownerUid", "status", "createdAt", "updatedAt"]
+    },
+    "NotificationItem": {
+      "title": "NotificationItem",
+      "description": "Academy announcement or direct notice.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "title": { "type": "string", "minLength": 1, "maxLength": 240 },
+        "message": { "type": "string", "minLength": 1, "maxLength": 3000 },
+        "audience": { "type": "string", "maxLength": 60 },
+        "date": { "type": "string", "maxLength": 40 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "title", "message", "audience", "date", "createdAt", "updatedAt"]
+    },
+    "EntertainmentVideo": {
+      "title": "EntertainmentVideo",
+      "description": "Knowledge & Entertainment streaming video entry.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "title": { "type": "string", "minLength": 1, "maxLength": 240 },
+        "description": { "type": "string", "maxLength": 6000 },
+        "thumbnailUrl": { "type": "string", "maxLength": 750000 },
+        "videoSource": { "type": "string", "enum": ["youtube", "upload"] },
+        "youtubeVideoId": { "type": "string", "maxLength": 40 },
+        "youtubeUrl": { "type": "string", "maxLength": 500 },
+        "storageUrl": { "type": "string", "maxLength": 500 },
+        "categoryId": { "type": "string", "maxLength": 128 },
+        "categoryName": { "type": "string", "maxLength": 120 },
+        "subTopic": { "type": "string", "maxLength": 160 },
+        "duration": { "type": "string", "maxLength": 40 },
+        "language": { "type": "string", "maxLength": 60 },
+        "releaseDate": { "type": "string", "maxLength": 40 },
+        "publishStatus": { "type": "string", "enum": ["Published", "Draft"] },
+        "featuredStatus": { "type": "boolean" },
+        "trendingStatus": { "type": "boolean" },
+        "recommendedStatus": { "type": "boolean" },
+        "views": { "type": "number" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "title", "videoSource", "publishStatus", "createdAt", "updatedAt"]
+    },
+    "EntertainmentSeries": {
+      "title": "EntertainmentSeries",
+      "description": "Educational web series in Knowledge & Entertainment hub.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "title": { "type": "string", "minLength": 1, "maxLength": 240 },
+        "description": { "type": "string", "maxLength": 6000 },
+        "coverImage": { "type": "string", "maxLength": 750000 },
+        "categoryId": { "type": "string", "maxLength": 128 },
+        "categoryName": { "type": "string", "maxLength": 120 },
+        "subTopic": { "type": "string", "maxLength": 160 },
+        "language": { "type": "string", "maxLength": 60 },
+        "publishStatus": { "type": "string", "enum": ["Published", "Draft"] },
+        "featuredStatus": { "type": "boolean" },
+        "trendingStatus": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "title", "publishStatus", "createdAt", "updatedAt"]
+    },
+    "EntertainmentEpisode": {
+      "title": "EntertainmentEpisode",
+      "description": "Episode belonging to an EntertainmentSeries.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "seriesId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "episodeNumber": { "type": "number" },
+        "title": { "type": "string", "minLength": 1, "maxLength": 240 },
+        "description": { "type": "string", "maxLength": 4000 },
+        "thumbnailUrl": { "type": "string", "maxLength": 750000 },
+        "videoSource": { "type": "string", "enum": ["youtube", "upload"] },
+        "youtubeVideoId": { "type": "string", "maxLength": 40 },
+        "youtubeUrl": { "type": "string", "maxLength": 500 },
+        "storageUrl": { "type": "string", "maxLength": 500 },
+        "duration": { "type": "string", "maxLength": 40 },
+        "publishStatus": { "type": "string", "enum": ["Published", "Draft"] },
+        "views": { "type": "number" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "seriesId", "episodeNumber", "title", "videoSource", "publishStatus", "createdAt", "updatedAt"]
+    },
+    "SkillSubmission": {
+      "title": "SkillSubmission",
+      "description": "Student skill, service, product, book, or entrepreneurship showcase entry.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ownerUid": { "type": "string", "maxLength": 128 },
+        "ownerId": { "type": "string", "maxLength": 128 },
+        "ownerName": { "type": "string", "maxLength": 160 },
+        "ownerAvatar": { "type": "string", "maxLength": 120000 },
+        "ownerClass": { "type": "string", "maxLength": 80 },
+        "ownerInstitution": { "type": "string", "maxLength": 180 },
+        "title": { "type": "string", "minLength": 1, "maxLength": 240 },
+        "workType": { "type": "string", "maxLength": 80 },
+        "categoryGroupId": { "type": "string", "maxLength": 80 },
+        "categoryName": { "type": "string", "maxLength": 140 },
+        "specificSkill": { "type": "string", "maxLength": 160 },
+        "description": { "type": "string", "maxLength": 10000 },
+        "coverImage": { "type": "string", "maxLength": 750000 },
+        "moderationStatus": { "type": "string", "enum": ["Pending", "Approved", "Rejected", "Draft", "Archived"] },
+        "moderationNote": { "type": "string", "maxLength": 500 },
+        "featured": { "type": "boolean" },
+        "views": { "type": "number" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "ownerUid", "ownerId", "title", "workType", "moderationStatus", "createdAt", "updatedAt"]
+    },
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Private user account & full profile record isolated to owner and admin.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ownerUid": { "type": "string", "maxLength": 128 },
+        "name": { "type": "string", "minLength": 1, "maxLength": 160 },
+        "email": { "type": "string", "maxLength": 200 },
+        "mobile": { "type": "string", "maxLength": 40 },
+        "role": { "type": "string", "enum": ["Student", "Teacher", "Admin"] },
+        "fatherName": { "type": "string", "maxLength": 160 },
+        "motherName": { "type": "string", "maxLength": 160 },
+        "institution": { "type": "string", "maxLength": 200 },
+        "classLevel": { "type": "string", "maxLength": 80 },
+        "department": { "type": "string", "maxLength": 60 },
+        "board": { "type": "string", "maxLength": 80 },
+        "session": { "type": "string", "maxLength": 40 },
+        "address": { "type": "string", "maxLength": 400 },
+        "avatar": { "type": "string", "maxLength": 750000 },
+        "coverPhoto": { "type": "string", "maxLength": 750000 },
+        "bio": { "type": "string", "maxLength": 2000 },
+        "dreams": { "type": "string", "maxLength": 400 },
+        "bestSubjects": { "type": "array" },
+        "skills": { "type": "array" },
+        "achievements": { "type": "array" },
+        "designation": { "type": "string", "maxLength": 160 },
+        "experience": { "type": "string", "maxLength": 200 },
+        "qualifications": { "type": "string", "maxLength": 300 },
+        "subjects": { "type": "array" },
+        "teacherApproved": { "type": "boolean" },
+        "enrolledCourses": { "type": "array" },
+        "purchasedBooks": { "type": "array" },
+        "enrolledBatches": { "type": "array" },
+        "guardianConsent": { "type": "boolean" },
+        "showProfilePublicly": { "type": "boolean" },
+        "showAvatarPublicly": { "type": "boolean" },
+        "showInstitution": { "type": "boolean" },
+        "showAchievements": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "ownerUid", "name", "role", "createdAt", "updatedAt"]
+    },
+    "PublicProfile": {
+      "title": "PublicProfile",
+      "description": "Non-PII public teacher and student directory card and portfolio header.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ownerUid": { "type": "string", "maxLength": 128 },
+        "name": { "type": "string", "minLength": 1, "maxLength": 160 },
+        "role": { "type": "string", "enum": ["Student", "Teacher"] },
+        "avatar": { "type": "string", "maxLength": 750000 },
+        "coverPhoto": { "type": "string", "maxLength": 750000 },
+        "institution": { "type": "string", "maxLength": 200 },
+        "classLevel": { "type": "string", "maxLength": 80 },
+        "department": { "type": "string", "maxLength": 60 },
+        "board": { "type": "string", "maxLength": 80 },
+        "session": { "type": "string", "maxLength": 40 },
+        "bio": { "type": "string", "maxLength": 2000 },
+        "dreams": { "type": "string", "maxLength": 400 },
+        "bestSubjects": { "type": "array" },
+        "skills": { "type": "array" },
+        "achievements": { "type": "array" },
+        "designation": { "type": "string", "maxLength": 160 },
+        "experience": { "type": "string", "maxLength": 200 },
+        "qualifications": { "type": "string", "maxLength": 300 },
+        "subjects": { "type": "array" },
+        "teacherApproved": { "type": "boolean" },
+        "showProfilePublicly": { "type": "boolean" },
+        "showAvatarPublicly": { "type": "boolean" },
+        "showInstitution": { "type": "boolean" },
+        "showAchievements": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "ownerUid", "name", "role", "showProfilePublicly", "createdAt", "updatedAt"]
+    },
+    "CustomerOrder": {
+      "title": "CustomerOrder",
+      "description": "Customer payment and cloth store delivery order isolated to owner and admin.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ownerUid": { "type": "string", "maxLength": 128 },
+        "userId": { "type": "string", "maxLength": 128 },
+        "userName": { "type": "string", "minLength": 1, "maxLength": 160 },
+        "userPhone": { "type": "string", "maxLength": 40 },
+        "itemId": { "type": "string", "maxLength": 128 },
+        "itemType": { "type": "string", "enum": ["course", "book", "batch", "cloth"] },
+        "itemTitle": { "type": "string", "minLength": 1, "maxLength": 240 },
+        "amount": { "type": "number" },
+        "method": { "type": "string", "maxLength": 40 },
+        "trxId": { "type": "string", "maxLength": 100 },
+        "size": { "type": "string", "maxLength": 40 },
+        "deliveryAddress": { "type": "string", "maxLength": 500 },
+        "date": { "type": "string", "maxLength": 40 },
+        "status": { "type": "string", "enum": ["Pending Verification", "Verified", "Rejected"] },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "ownerUid", "userName", "itemId", "itemType", "itemTitle", "amount", "status", "createdAt", "updatedAt"]
+    },
+    "CustomerInquiry": {
+      "title": "CustomerInquiry",
+      "description": "Customer contact, admission, cloth order inquiry, or feedback submission isolated to owner and admin.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ownerUid": { "type": "string", "maxLength": 128 },
+        "name": { "type": "string", "minLength": 1, "maxLength": 160 },
+        "phone": { "type": "string", "minLength": 5, "maxLength": 40 },
+        "email": { "type": "string", "maxLength": 200 },
+        "inquiryType": { "type": "string", "maxLength": 80 },
+        "subject": { "type": "string", "maxLength": 200 },
+        "message": { "type": "string", "minLength": 2, "maxLength": 4000 },
+        "status": { "type": "string", "enum": ["New", "Contacted", "Resolved"] },
+        "adminNote": { "type": "string", "maxLength": 1000 },
+        "date": { "type": "string", "maxLength": 40 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "ownerUid", "name", "phone", "inquiryType", "message", "status", "createdAt", "updatedAt"]
+    },
+    "SkillCategoryGroup": {
+      "title": "SkillCategoryGroup",
+      "description": "Student skills category group and sub-skills list.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "code": { "type": "string", "maxLength": 16 },
+        "nameBn": { "type": "string", "minLength": 1, "maxLength": 160 },
+        "nameEn": { "type": "string", "maxLength": 160 },
+        "skills": { "type": "array" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "nameBn", "skills", "updatedAt"]
+    }
+  },
+  "firestore": {
+    "/admins/{adminId}": {
+      "schema": { "$ref": "#/entities/AdminRecord" },
+      "description": "Authorized admin UID documents."
+    },
+    "/academy_settings/{settingId}": {
+      "schema": { "$ref": "#/entities/AcademySettings" },
+      "description": "Public academy branding, links, and payment contact settings."
+    },
+    "/courses/{courseId}": {
+      "schema": { "$ref": "#/entities/Course" },
+      "description": "Coaching courses catalog."
+    },
+    "/academic_books/{bookId}": {
+      "schema": { "$ref": "#/entities/AcademicBook" },
+      "description": "Academic books, e-books, PDFs, and hardcovers."
+    },
+    "/reader_books/{bookId}": {
+      "schema": { "$ref": "#/entities/ReaderBook" },
+      "description": "Outside Academic Reading digital library books."
+    },
+    "/video_classes/{videoId}": {
+      "schema": { "$ref": "#/entities/VideoClass" },
+      "description": "Important YouTube video classes."
+    },
+    "/cloth_products/{productId}": {
+      "schema": { "$ref": "#/entities/ClothProduct" },
+      "description": "Official academy cloth store products."
+    },
+    "/resources/{resourceId}": {
+      "schema": { "$ref": "#/entities/Resource" },
+      "description": "Free notes, suggestions, and study resources."
+    },
+    "/offline_branches/{branchId}": {
+      "schema": { "$ref": "#/entities/OfflineBranch" },
+      "description": "Physical offline coaching branches."
+    },
+    "/offline_batches/{batchId}": {
+      "schema": { "$ref": "#/entities/OfflineBatch" },
+      "description": "Offline class batches."
+    },
+    "/exams/{examId}": {
+      "schema": { "$ref": "#/entities/Exam" },
+      "description": "MCQ exams without answer keys."
+    },
+    "/exam_answer_keys/{examId}": {
+      "schema": { "$ref": "#/entities/ExamAnswerKey" },
+      "description": "Private admin-only MCQ answer keys."
+    },
+    "/posts/{postId}": {
+      "schema": { "$ref": "#/entities/Post" },
+      "description": "Educational articles and blog posts."
+    },
+    "/notifications/{notifId}": {
+      "schema": { "$ref": "#/entities/NotificationItem" },
+      "description": "Public announcements and notices."
+    },
+    "/entertainment_videos/{videoId}": {
+      "schema": { "$ref": "#/entities/EntertainmentVideo" },
+      "description": "Knowledge & Entertainment streaming videos."
+    },
+    "/entertainment_series/{seriesId}": {
+      "schema": { "$ref": "#/entities/EntertainmentSeries" },
+      "description": "Knowledge & Entertainment educational series."
+    },
+    "/entertainment_episodes/{epId}": {
+      "schema": { "$ref": "#/entities/EntertainmentEpisode" },
+      "description": "Episodes linked to an EntertainmentSeries."
+    },
+    "/skill_categories/{catId}": {
+      "schema": { "$ref": "#/entities/SkillCategoryGroup" },
+      "description": "Student skill category groups and skill tags."
+    },
+    "/skill_submissions/{subId}": {
+      "schema": { "$ref": "#/entities/SkillSubmission" },
+      "description": "Student skills, products, services, and entrepreneurship portfolio items."
+    },
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "Private student and teacher profiles isolated to owner and admin."
+    },
+    "/public_profiles/{userId}": {
+      "schema": { "$ref": "#/entities/PublicProfile" },
+      "description": "Public non-PII teacher and student profile directory."
+    },
+    "/customer_orders/{orderId}": {
+      "schema": { "$ref": "#/entities/CustomerOrder" },
+      "description": "Customer course, book, batch, and cloth orders isolated to owner and admin."
+    },
+    "/customer_inquiries/{inquiryId}": {
+      "schema": { "$ref": "#/entities/CustomerInquiry" },
+      "description": "Customer inquiries, admission leads, and feedback submissions isolated to owner and admin."
+    }
+  }
+}

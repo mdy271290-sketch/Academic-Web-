@@ -1,0 +1,98 @@
+/**
+ * Payload-First Security Test Suite (Dirty Dozen Verification)
+ * Run conceptually or with @firebase/rules-unit-testing against local Firebase Emulator.
+ */
+export const DIRTY_DOZEN_PAYLOADS = [
+  {
+    name: '1. Unverified Admin Email Spoof',
+    auth: { uid: 'attacker-1', token: { email: 'mdy271290@gmail.com', email_verified: false } },
+    path: 'courses/c-spoof-1',
+    op: 'create',
+    expected: 'PERMISSION_DENIED',
+  },
+  {
+    name: '2. Self-Privilege Escalation on User Profile',
+    auth: { uid: 'student-1', token: { email: 'student@gmail.com', email_verified: true } },
+    path: 'users/student-1',
+    op: 'create',
+    payload: { id: 'student-1', ownerUid: 'student-1', name: 'Attacker', role: 'Admin' },
+    expected: 'PERMISSION_DENIED',
+  },
+  {
+    name: '3. Ghost Shadow Field Injection on Order',
+    auth: { uid: 'student-1', token: { email: 'student@gmail.com', email_verified: true } },
+    path: 'customer_orders/ord-shadow',
+    op: 'create',
+    payload: { id: 'ord-shadow', ownerUid: 'student-1', isVerified: true, status: 'Pending Verification' },
+    expected: 'PERMISSION_DENIED',
+  },
+  {
+    name: '4. Owner Spoofing on Customer Inquiry',
+    auth: { uid: 'student-1', token: { email: 'student@gmail.com', email_verified: true } },
+    path: 'customer_inquiries/inq-spoof',
+    op: 'create',
+    payload: { id: 'inq-spoof', ownerUid: 'victim-uid', name: 'X', phone: '01700000000', inquiryType: 'General', message: 'Hi', status: 'New' },
+    expected: 'PERMISSION_DENIED',
+  },
+  {
+    name: '5. PII Blanket Read on Customer Inquiries',
+    auth: { uid: 'student-1', token: { email: 'student@gmail.com', email_verified: true } },
+    path: 'customer_inquiries',
+    op: 'list',
+    expected: 'PERMISSION_DENIED',
+  },
+  {
+    name: '6. ID Poisoning Attack',
+    auth: { uid: 'mdy-admin', token: { email: 'mdy271290@gmail.com', email_verified: true } },
+    path: 'courses/invalid..id$$$',
+    op: 'create',
+    expected: 'PERMISSION_DENIED',
+  },
+  {
+    name: '7. Denial-of-Wallet Oversized String',
+    auth: { uid: 'student-1', token: { email: 'student@gmail.com', email_verified: true } },
+    path: 'customer_inquiries/inq-big',
+    op: 'create',
+    payload: { messageLength: 1_500_000 },
+    expected: 'PERMISSION_DENIED',
+  },
+  {
+    name: '8. Type Poisoning on Post Update',
+    auth: { uid: 'student-1', token: { email: 'student@gmail.com', email_verified: true } },
+    path: 'posts/post-1',
+    op: 'update',
+    payload: { tags: 'not-an-array' },
+    expected: 'PERMISSION_DENIED',
+  },
+  {
+    name: '9. Terminal State Bypass on Order',
+    auth: { uid: 'student-1', token: { email: 'student@gmail.com', email_verified: true } },
+    path: 'customer_orders/ord-1',
+    op: 'create',
+    payload: { id: 'ord-1', ownerUid: 'student-1', status: 'Verified' },
+    expected: 'PERMISSION_DENIED',
+  },
+  {
+    name: '10. Exam Answer Key Exfiltration',
+    auth: { uid: 'student-1', token: { email: 'student@gmail.com', email_verified: true } },
+    path: 'exam_answer_keys/ex-1',
+    op: 'get',
+    expected: 'PERMISSION_DENIED',
+  },
+  {
+    name: '11. Unbounded Array Injection',
+    auth: { uid: 'mdy-admin', token: { email: 'mdy271290@gmail.com', email_verified: true } },
+    path: 'cloth_products/cp-1',
+    op: 'create',
+    payload: { sizesCount: 500 },
+    expected: 'PERMISSION_DENIED',
+  },
+  {
+    name: '12. Client Timestamp Forgery',
+    auth: { uid: 'student-1', token: { email: 'student@gmail.com', email_verified: true } },
+    path: 'customer_inquiries/inq-ts',
+    op: 'create',
+    payload: { createdAt: '1999-01-01T00:00:00Z' },
+    expected: 'PERMISSION_DENIED',
+  },
+];

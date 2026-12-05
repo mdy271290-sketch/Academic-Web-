@@ -1,16 +1,38 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import {
   ShieldCheck, Users, BookOpen, Building, CreditCard, Settings,
-  FileText, Bell, Activity, Plus, Trash2, Check, X, Upload, BookOpenCheck, GraduationCap, Wand2
+  FileText, Bell, Activity, Plus, Trash2, Check, X, Upload, BookOpenCheck,
+  GraduationCap, Wand2, Newspaper, Eye, Sparkles, PlayCircle, ShoppingBag, Smartphone,
+  Briefcase, Star, Flag, Edit3, Archive, Search, Cloud, CloudOff, RefreshCw, Download,
+  MessageSquare, Phone, Mail, AlertTriangle, CheckCircle2
 } from 'lucide-react';
+import { onAuthStateChanged } from 'firebase/auth';
+import { auth, isFirebaseBootstrappedAdmin, signInWithFirebaseGoogle } from '../firebase';
 import {
-  User, Course, AcademicBook, OfflineBranch, OfflineBatch, Payment, AcademySettings
+  syncAdminOverviewToCloud,
+  pullFullAdminSnapshotFromCloud,
+  deleteCloudItem,
+} from '../utils/cloudSync';
+import {
+  User, Course, AcademicBook, OfflineBranch, OfflineBatch, Payment, AcademySettings, VideoClass, ClothProduct,
+  SkillSubmission, SkillCategoryGroup, CustomSkillRequest, SkillReport,
+  CustomerInquiry, Exam, ExamQuestion, Resource, NotificationItem
 } from '../types';
-import { generateBookCoverDataUrl, readFileAsDataUrl } from '../utils/coverGenerator';
+import {
+  generateBookCoverDataUrl,
+  readFileAsDataUrl,
+  compressImageFileToDataUrl,
+  validatePdfFileSize,
+  isSafeUrl,
+} from '../utils/coverGenerator';
+import { ArticleEditorModal } from './ArticleEditorModal';
+import { AdminEntertainmentManager } from './AdminEntertainmentManager';
+import { DEFAULT_ENTERTAINMENT_CATEGORIES, DEFAULT_ENTERTAINMENT_FEATURED } from '../data/entertainmentCategories';
 
 interface AdminDashboardProps {
   currentUser: User;
   authToken: string;
+  initialSection?: string;
   onRefreshPublic: () => void;
   onOpenReaderApp: () => void;
   onNotify: (msg: string) => void;
@@ -19,254 +41,978 @@ interface AdminDashboardProps {
 export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   currentUser,
   authToken,
+  initialSection,
   onRefreshPublic,
   onOpenReaderApp,
   onNotify,
 }) => {
   const [section, setSection] = useState<
-    'overview' | 'users' | 'courses' | 'books' | 'resources' | 'offline' | 'exams' | 'payments' | 'settings' | 'logs'
-  >('overview');
+    'overview' | 'users' | 'inquiries' | 'student-skills' | 'entertainment' | 'courses' | 'video-classes' | 'books' | 'cloth-store' | 'resources' | 'articles' | 'offline' | 'exams' | 'payments' | 'settings' | 'logs'
+  >((initialSection as any) || 'overview');
   const [data, setData] = useState<any>(null);
   const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState('');
+  const [articleModalOpen, setArticleModalOpen] = useState(false);
+  const [articleInitialType, setArticleInitialType] = useState<'Article' | 'Blog'>('Article');
+
+  // Firebase Cloud Sync states
+  const [cloudUserEmail, setCloudUserEmail] = useState<string | null>(auth.currentUser?.email || null);
+  const [cloudSyncing, setCloudSyncing] = useState(false);
+  const [lastSyncedAt, setLastSyncedAt] = useState<string>('');
+  const hasAutoHydratedRef = useRef(false);
+
+  // Student Skills Management states
+  const [skillSubTab, setSkillSubTab] = useState<'works' | 'categories' | 'reports' | 'stats'>('works');
+  const [skillStatusFilter, setSkillStatusFilter] = useState<string>('All');
+  const [skillSearch, setSkillSearch] = useState('');
+  const [rejectNoteId, setRejectNoteId] = useState<string | null>(null);
+  const [rejectNoteText, setRejectNoteText] = useState('');
+  const [editingSkill, setEditingSkill] = useState<{
+    id: string;
+    title: string;
+    categoryGroupId: string;
+    specificSkill: string;
+    description: string;
+  } | null>(null);
+  const [confirmDeleteSkillId, setConfirmDeleteSkillId] = useState<string | null>(null);
+  const [newCategoryForm, setNewCategoryForm] = useState({ nameBn: '', nameEn: '', skills: '' });
+  const [addSkillDrafts, setAddSkillDrafts] = useState<Record<string, string>>({});
+
+  // Customer Inquiry Admin Note drafts
+  const [inquiryNotes, setInquiryNotes] = useState<Record<string, string>>({});
 
   // Forms
   const [newCourse, setNewCourse] = useState({ title: '', category: 'HSC', price: 0, originalPrice: 0, lessonsCount: 20, duration: '3 Months', description: '', thumbnail: '' });
-  const [newBook, setNewBook] = useState({ title: '', author: '', publisher: '', subject: '', class: 'HSC', price: 0, description: '', cover: '', pdfData: '' });
+  const [newBook, setNewBook] = useState<{
+    title: string; author: string; publisher: string; subject: string; class: string;
+    sector: 'একাডেমিক বই' | 'একাডেমিক ই-বুক' | 'পিডিএফ' | 'হার্ডকভার';
+    price: number; description: string; cover: string; pdfData: string;
+  }>({ title: '', author: '', publisher: '', subject: '', class: 'HSC', sector: 'একাডেমিক বই', price: 0, description: '', cover: '', pdfData: '' });
+  const [newVideoClass, setNewVideoClass] = useState({ youtubeUrl: '', title: '', thumbnail: '', subject: 'HSC / SSC', instructor: '', description: '' });
+  const [parsingYoutube, setParsingYoutube] = useState(false);
+  const [newCloth, setNewCloth] = useState({ name: '', category: 'T-Shirt', price: 450, originalPrice: 550, sizes: 'M, L, XL, XXL', color: 'Black', image: '', description: '' });
   const [newResource, setNewResource] = useState({ title: '', category: 'Class Notes', class: 'HSC', size: 'PDF', content: '', fileData: '' });
   const [newBranch, setNewBranch] = useState({ name: '', address: '', phone: '', rooms: '', notice: '' });
   const [newBatch, setNewBatch] = useState({ name: '', branch: '', room: '', instructor: '', schedule: '', capacity: 40, monthlyFee: 0 });
   const [newExam, setNewExam] = useState({ title: '', subject: '', totalMarks: 10, durationMinutes: 20, qText: '', opt0: '', opt1: '', opt2: '', opt3: '', correctIndex: 0 });
+  const [draftExamQuestions, setDraftExamQuestions] = useState<ExamQuestion[]>([]);
   const [newNotif, setNewNotif] = useState({ title: '', message: '', audience: 'All' });
   const [settingsForm, setSettingsForm] = useState<AcademySettings | null>(null);
+
+  useEffect(() => {
+    if (initialSection) {
+      setSection(initialSection as any);
+    }
+  }, [initialSection]);
+
+  useEffect(() => {
+    const unsub = onAuthStateChanged(auth, (u) => {
+      setCloudUserEmail(u?.emailVerified ? u.email || null : null);
+    });
+    return () => unsub();
+  }, []);
 
   useEffect(() => {
     loadOverview();
   }, [authToken]);
 
-  const loadOverview = async () => {
+  const cloudReady = Boolean(
+    cloudUserEmail && cloudUserEmail.trim().toLowerCase() === 'mdy271290@gmail.com'
+  );
+
+  const loadOverview = async (syncAfterLoad = false, overrideToken?: string) => {
+    setLoadError('');
+    const activeToken = overrideToken || authToken;
     try {
-      const res = await fetch('/api/admin/overview', {
-        headers: { Authorization: `Bearer ${authToken}` },
+      let res = await fetch('/api/admin/overview', {
+        headers: { Authorization: `Bearer ${activeToken}` },
       });
-      const json = await res.json();
-      if (json.success) {
-        setData(json);
-        setSettingsForm(json.academySettings);
+      if (res.status === 401 && auth.currentUser?.emailVerified) {
+        try {
+          const idToken = await auth.currentUser.getIdToken();
+          const recRes = await fetch('/api/auth/firebase-session', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ idToken }),
+          });
+          const recJson = await recRes.json();
+          if (recRes.ok && recJson.success && recJson.token) {
+            localStorage.setItem('et_auth_token', recJson.token);
+            localStorage.setItem('et_current_user', JSON.stringify(recJson.user));
+            res = await fetch('/api/admin/overview', {
+              headers: { Authorization: `Bearer ${recJson.token}` },
+            });
+          }
+        } catch {
+          // fall through to standard error
+        }
       }
+      const json = await res.json();
+      if (!res.ok || !json.success) {
+        setLoadError(json.message || 'অ্যাডমিন প্যানেলের তথ্য লোড করা যায়নি। পুনরায় লগইন করুন।');
+        return null;
+      }
+      setData(json);
+      setSettingsForm(json.academySettings);
+      if (syncAfterLoad && isFirebaseBootstrappedAdmin()) {
+        setCloudSyncing(true);
+        try {
+          const syncRes = await syncAdminOverviewToCloud(json);
+          setLastSyncedAt(new Date().toLocaleTimeString());
+          if (syncRes.failedCount > 0) {
+            onNotify(`${syncRes.syncedCount}টি তথ্য ক্লাউডে সেভ হয়েছে (${syncRes.failedCount}টি আইটেমে সীমাবদ্ধতা ছিল)।`);
+          }
+        } catch (err) {
+          console.error('Cloud sync warning:', err);
+          onNotify('ডাটা লোকাল সার্ভারে সেভ হয়েছে, তবে Google ক্লাউড সিঙ্কে সমস্যা হয়েছে।');
+        } finally {
+          setCloudSyncing(false);
+        }
+      }
+      return json;
+    } catch {
+      setLoadError('সার্ভারের সাথে সংযোগ বিচ্ছিন্ন হয়েছে।');
+      return null;
     } finally {
       setLoading(false);
     }
   };
 
-  if (loading || !data || !settingsForm) {
+  // Auto-merge cloud data on first connect so data added before container restarts is never lost
+  useEffect(() => {
+    if (!cloudReady || !data || hasAutoHydratedRef.current) return;
+    hasAutoHydratedRef.current = true;
+    (async () => {
+      try {
+        setCloudSyncing(true);
+        const cloudSnap = await pullFullAdminSnapshotFromCloud();
+        if (cloudSnap) {
+          const restoreRes = await fetch('/api/admin/restore-from-cloud', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${authToken}` },
+            body: JSON.stringify({ ...cloudSnap, replace: false }),
+          });
+          if (restoreRes.ok) {
+            const refreshed = await loadOverview(false);
+            if (refreshed) {
+              await syncAdminOverviewToCloud(refreshed);
+              setLastSyncedAt(new Date().toLocaleTimeString());
+            }
+            onRefreshPublic();
+          }
+        }
+      } catch (err) {
+        console.error('Auto-hydrate failed:', err);
+      } finally {
+        setCloudSyncing(false);
+      }
+    })();
+  }, [cloudReady, Boolean(data)]);
+
+  const connectGoogleCloudSync = async () => {
+    setCloudSyncing(true);
+    try {
+      const fbUser = await signInWithFirebaseGoogle();
+      const email = (fbUser.email || '').trim().toLowerCase();
+      if (email !== 'mdy271290@gmail.com') {
+        onNotify(`অনুগ্রহ করে অনুমোদিত অ্যাডমিন Google অ্যাকাউন্ট (mdy271290@gmail.com) দিয়ে কানেক্ট করুন। আপনি ${fbUser.email} দিয়ে প্রবেশ করেছেন।`);
+        return;
+      }
+      setCloudUserEmail(fbUser.email || null);
+      const cloudSnap = await pullFullAdminSnapshotFromCloud();
+      if (cloudSnap) {
+        const res = await fetch('/api/admin/restore-from-cloud', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${authToken}` },
+          body: JSON.stringify({ ...cloudSnap, replace: false }),
+        });
+        const rJson = await res.json();
+        if (res.ok && rJson.success) {
+          const fresh = await loadOverview(false);
+          if (fresh) {
+            await syncAdminOverviewToCloud(fresh);
+            setLastSyncedAt(new Date().toLocaleTimeString());
+          }
+          onRefreshPublic();
+        }
+      } else if (data) {
+        await syncAdminOverviewToCloud(data);
+        setLastSyncedAt(new Date().toLocaleTimeString());
+      }
+      onNotify('Google ক্লাউড স্থায়ী ডেটাবেজ সংযুক্ত হয়েছে!');
+    } catch (err: any) {
+      onNotify(err?.message || 'Google ক্লাউড সংযোগ বাতিল বা ব্যর্থ হয়েছে।');
+    } finally {
+      setCloudSyncing(false);
+    }
+  };
+
+  const manualCloudBackup = async () => {
+    if (!isFirebaseBootstrappedAdmin()) {
+      await connectGoogleCloudSync();
+      return;
+    }
+    setCloudSyncing(true);
+    try {
+      const fresh = (await loadOverview(false)) || data;
+      if (fresh) {
+        const res = await syncAdminOverviewToCloud(fresh, { pruneOrphans: true });
+        setLastSyncedAt(new Date().toLocaleTimeString());
+        onNotify(`সফলভাবে ${res.syncedCount}টি তথ্য স্থায়ী Google ক্লাউডে সংরক্ষণ করা হয়েছে!`);
+      }
+    } catch (err: any) {
+      onNotify(err?.message || 'ক্লাউড সিঙ্ক ব্যর্থ হয়েছে।');
+    } finally {
+      setCloudSyncing(false);
+    }
+  };
+
+  if (loading) {
     return (
       <div className="py-16 text-center text-sm text-slate-500">অ্যাডমিন কন্ট্রোল প্যানেল লোড হচ্ছে...</div>
     );
   }
 
+  if (loadError || !data || !settingsForm) {
+    return (
+      <div className="max-w-lg mx-auto my-12 p-8 rounded-3xl border border-rose-500/30 bg-rose-500/5 text-center space-y-4">
+        <AlertTriangle className="w-10 h-10 text-rose-500 mx-auto" />
+        <h3 className="font-extrabold text-lg text-slate-900 dark:text-white">অ্যাডমিন প্যানেল লোড করা যায়নি</h3>
+        <p className="text-xs text-slate-600 dark:text-slate-300">
+          {loadError || 'আপনার লগইন সেশনের মেয়াদ শেষ হয়ে থাকতে পারে। অনুগ্রহ করে পুনরায় লগইন করুন।'}
+        </p>
+        <div className="flex justify-center gap-3">
+          <button
+            type="button"
+            onClick={() => { setLoading(true); loadOverview(); }}
+            className="px-4 py-2.5 rounded-xl bg-sky-600 text-white text-xs font-bold inline-flex items-center gap-1.5"
+          >
+            <RefreshCw className="w-4 h-4" /> আবার চেষ্টা করুন
+          </button>
+        </div>
+      </div>
+    );
+  }
+
   const changeUserRole = async (userId: string, role: 'Student' | 'Teacher' | 'Admin') => {
-    const res = await fetch(`/api/admin/users/${userId}/role`, {
-      method: 'PUT',
-      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${authToken}` },
-      body: JSON.stringify({ role }),
-    });
-    const json = await res.json();
-    if (json.success) {
-      onNotify(`রোল পরিবর্তন করে ${role} করা হয়েছে।`);
-      loadOverview();
-      onRefreshPublic();
-    } else {
-      onNotify(json.message || 'রোল পরিবর্তন ব্যর্থ হয়েছে।');
+    try {
+      const res = await fetch(`/api/admin/users/${userId}/role`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${authToken}` },
+        body: JSON.stringify({ role }),
+      });
+      const json = await res.json();
+      if (res.ok && json.success) {
+        onNotify(`রোল পরিবর্তন করে ${role} করা হয়েছে।`);
+        await loadOverview(true);
+        onRefreshPublic();
+      } else {
+        onNotify(json.message || 'রোল পরিবর্তন ব্যর্থ হয়েছে।');
+      }
+    } catch {
+      onNotify('সার্ভারের সাথে সংযোগ করা যায়নি।');
     }
   };
 
   const addCourse = async (e: React.FormEvent) => {
     e.preventDefault();
-    const res = await fetch('/api/teacher/courses', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${authToken}` },
-      body: JSON.stringify(newCourse),
-    });
-    const json = await res.json();
-    if (json.success) {
-      onNotify('কোর্স প্রকাশিত হয়েছে!');
-      setNewCourse({ title: '', category: 'HSC', price: 0, originalPrice: 0, lessonsCount: 20, duration: '3 Months', description: '', thumbnail: '' });
-      loadOverview();
-      onRefreshPublic();
+    try {
+      const res = await fetch('/api/teacher/courses', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${authToken}` },
+        body: JSON.stringify(newCourse),
+      });
+      const json = await res.json();
+      if (res.ok && json.success) {
+        onNotify('কোর্স স্থায়ীভাবে প্রকাশিত হয়েছে!');
+        setNewCourse({ title: '', category: 'HSC', price: 0, originalPrice: 0, lessonsCount: 20, duration: '3 Months', description: '', thumbnail: '' });
+        await loadOverview(true);
+        onRefreshPublic();
+      } else {
+        onNotify(json.message || 'কোর্স যোগ করা যায়নি।');
+      }
+    } catch {
+      onNotify('সার্ভার ত্রুটি হয়েছে। আবার চেষ্টা করুন।');
+    }
+  };
+
+  const deleteCourse = async (courseId: string) => {
+    try {
+      const res = await fetch(`/api/admin/courses/${courseId}`, {
+        method: 'DELETE',
+        headers: { Authorization: `Bearer ${authToken}` },
+      });
+      const json = await res.json();
+      if (res.ok && json.success) {
+        await deleteCloudItem('courses', courseId);
+        onNotify('কোর্স স্থায়ীভাবে মুছে ফেলা হয়েছে।');
+        await loadOverview(true);
+        onRefreshPublic();
+      } else {
+        onNotify(json.message || 'কোর্স মুছা যায়নি।');
+      }
+    } catch {
+      onNotify('সার্ভার ত্রুটি হয়েছে।');
     }
   };
 
   const addAcademicBook = async (e: React.FormEvent) => {
     e.preventDefault();
-    const cover = newBook.cover || generateBookCoverDataUrl({
-      title: newBook.title,
-      author: newBook.author || currentUser.name,
-      publisher: newBook.publisher || settingsForm.name,
-      category: 'Academic',
-    });
-    const res = await fetch('/api/teacher/books', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${authToken}` },
-      body: JSON.stringify({ ...newBook, cover }),
-    });
-    const json = await res.json();
-    if (json.success) {
-      onNotify('একাডেমিক বই প্রকাশিত হয়েছে!');
-      setNewBook({ title: '', author: '', publisher: '', subject: '', class: 'HSC', price: 0, description: '', cover: '', pdfData: '' });
-      loadOverview();
-      onRefreshPublic();
+    try {
+      const cover = newBook.cover || generateBookCoverDataUrl({
+        title: newBook.title,
+        author: newBook.author || currentUser.name,
+        publisher: newBook.publisher || settingsForm.name,
+        category: 'Academic',
+      });
+      const res = await fetch('/api/teacher/books', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${authToken}` },
+        body: JSON.stringify({ ...newBook, cover }),
+      });
+      const json = await res.json();
+      if (res.ok && json.success) {
+        onNotify('একাডেমিক বই স্থায়ীভাবে প্রকাশিত হয়েছে!');
+        setNewBook({ title: '', author: '', publisher: '', subject: '', class: 'HSC', sector: 'একাডেমিক বই', price: 0, description: '', cover: '', pdfData: '' });
+        await loadOverview(true);
+        onRefreshPublic();
+      } else {
+        onNotify(json.message || 'বই যোগ করা যায়নি।');
+      }
+    } catch {
+      onNotify('সার্ভার ত্রুটি হয়েছে।');
+    }
+  };
+
+  const deleteAcademicBook = async (bookId: string) => {
+    try {
+      const res = await fetch(`/api/admin/books/${bookId}`, {
+        method: 'DELETE',
+        headers: { Authorization: `Bearer ${authToken}` },
+      });
+      const json = await res.json();
+      if (res.ok && json.success) {
+        await deleteCloudItem('academic_books', bookId);
+        onNotify('একাডেমিক বই স্থায়ীভাবে মুছে ফেলা হয়েছে।');
+        await loadOverview(true);
+        onRefreshPublic();
+      } else {
+        onNotify(json.message || 'বই মুছা যায়নি।');
+      }
+    } catch {
+      onNotify('সার্ভার ত্রুটি হয়েছে।');
+    }
+  };
+
+  const handleParseYoutube = async (urlVal?: string) => {
+    const targetUrl = (urlVal !== undefined ? urlVal : newVideoClass.youtubeUrl).trim();
+    if (!targetUrl) return;
+    setParsingYoutube(true);
+    try {
+      const res = await fetch('/api/utils/parse-youtube', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${authToken}` },
+        body: JSON.stringify({ youtubeUrl: targetUrl }),
+      });
+      const json = await res.json();
+      if (res.ok && json.success) {
+        setNewVideoClass((prev) => ({
+          ...prev,
+          youtubeUrl: targetUrl,
+          title: json.title || prev.title,
+          thumbnail: json.thumbnail || prev.thumbnail,
+        }));
+        onNotify('ইউটিউব ভিডিওর শিরোনাম ও থাম্বনেল স্বয়ংক্রিয়ভাবে যুক্ত হয়েছে!');
+      } else {
+        onNotify(json.message || 'সঠিক ইউটিউব লিংক দিন।');
+      }
+    } catch {
+      onNotify('ইউটিউব তথ্য আনা যায়নি।');
+    } finally {
+      setParsingYoutube(false);
+    }
+  };
+
+  const addVideoClass = async (e: React.FormEvent) => {
+    e.preventDefault();
+    try {
+      const res = await fetch('/api/admin/video-classes', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${authToken}` },
+        body: JSON.stringify(newVideoClass),
+      });
+      const json = await res.json();
+      if (res.ok && json.success) {
+        onNotify('গুরুত্বপূর্ণ ভিডিও ক্লাস স্থায়ীভাবে প্রকাশিত হয়েছে!');
+        setNewVideoClass({ youtubeUrl: '', title: '', thumbnail: '', subject: 'HSC / SSC', instructor: '', description: '' });
+        await loadOverview(true);
+        onRefreshPublic();
+      } else {
+        onNotify(json.message || 'ভিডিও ক্লাস যোগ করা যায়নি।');
+      }
+    } catch {
+      onNotify('সার্ভার ত্রুটি হয়েছে।');
+    }
+  };
+
+  const addClothProduct = async (e: React.FormEvent) => {
+    e.preventDefault();
+    try {
+      const res = await fetch('/api/admin/cloth-products', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${authToken}` },
+        body: JSON.stringify(newCloth),
+      });
+      const json = await res.json();
+      if (res.ok && json.success) {
+        onNotify('ক্লোথ স্টোরে নতুন পোশাক স্থায়ীভাবে যুক্ত হয়েছে!');
+        setNewCloth({ name: '', category: 'T-Shirt', price: 450, originalPrice: 550, sizes: 'M, L, XL, XXL', color: 'Black', image: '', description: '' });
+        await loadOverview(true);
+        onRefreshPublic();
+      } else {
+        onNotify(json.message || 'প্রোডাক্ট যোগ করা যায়নি।');
+      }
+    } catch {
+      onNotify('সার্ভার ত্রুটি হয়েছে।');
     }
   };
 
   const addResource = async (e: React.FormEvent) => {
     e.preventDefault();
-    const res = await fetch('/api/admin/resources', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${authToken}` },
-      body: JSON.stringify(newResource),
-    });
-    const json = await res.json();
-    if (json.success) {
-      onNotify('ফ্রি রিসোর্স যুক্ত হয়েছে!');
-      setNewResource({ title: '', category: 'Class Notes', class: 'HSC', size: 'PDF', content: '', fileData: '' });
-      loadOverview();
-      onRefreshPublic();
+    try {
+      const res = await fetch('/api/admin/resources', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${authToken}` },
+        body: JSON.stringify(newResource),
+      });
+      const json = await res.json();
+      if (res.ok && json.success) {
+        onNotify('ফ্রি রিসোর্স স্থায়ীভাবে যুক্ত হয়েছে!');
+        setNewResource({ title: '', category: 'Class Notes', class: 'HSC', size: 'PDF', content: '', fileData: '' });
+        await loadOverview(true);
+        onRefreshPublic();
+      } else {
+        onNotify(json.message || 'রিসোর্স যোগ করা যায়নি।');
+      }
+    } catch {
+      onNotify('সার্ভার ত্রুটি হয়েছে।');
+    }
+  };
+
+  const deleteResource = async (resId: string) => {
+    try {
+      const res = await fetch(`/api/admin/resources/${resId}`, {
+        method: 'DELETE',
+        headers: { Authorization: `Bearer ${authToken}` },
+      });
+      const json = await res.json();
+      if (res.ok && json.success) {
+        await deleteCloudItem('resources', resId);
+        onNotify('রিসোর্স মুছে ফেলা হয়েছে।');
+        await loadOverview(true);
+        onRefreshPublic();
+      } else {
+        onNotify(json.message || 'রিসোর্স মুছা যায়নি।');
+      }
+    } catch {
+      onNotify('সার্ভার ত্রুটি হয়েছে।');
     }
   };
 
   const addBranch = async (e: React.FormEvent) => {
     e.preventDefault();
-    const res = await fetch('/api/admin/offline-branches', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${authToken}` },
-      body: JSON.stringify(newBranch),
-    });
-    const json = await res.json();
-    if (json.success) {
-      onNotify('নতুন অফলাইন ব্রাঞ্চ যুক্ত হয়েছে!');
-      setNewBranch({ name: '', address: '', phone: '', rooms: '', notice: '' });
-      loadOverview();
-      onRefreshPublic();
+    try {
+      const res = await fetch('/api/admin/offline-branches', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${authToken}` },
+        body: JSON.stringify(newBranch),
+      });
+      const json = await res.json();
+      if (res.ok && json.success) {
+        onNotify('নতুন অফলাইন ব্রাঞ্চ স্থায়ীভাবে যুক্ত হয়েছে!');
+        setNewBranch({ name: '', address: '', phone: '', rooms: '', notice: '' });
+        await loadOverview(true);
+        onRefreshPublic();
+      } else {
+        onNotify(json.message || 'ব্রাঞ্চ যোগ করা যায়নি।');
+      }
+    } catch {
+      onNotify('সার্ভার ত্রুটি হয়েছে।');
     }
   };
 
   const addBatch = async (e: React.FormEvent) => {
     e.preventDefault();
-    const res = await fetch('/api/admin/offline-batches', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${authToken}` },
-      body: JSON.stringify(newBatch),
-    });
-    const json = await res.json();
-    if (json.success) {
-      onNotify('নতুন অফলাইন ব্যাচ যুক্ত হয়েছে!');
-      setNewBatch({ name: '', branch: '', room: '', instructor: '', schedule: '', capacity: 40, monthlyFee: 0 });
-      loadOverview();
-      onRefreshPublic();
+    try {
+      const res = await fetch('/api/admin/offline-batches', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${authToken}` },
+        body: JSON.stringify(newBatch),
+      });
+      const json = await res.json();
+      if (res.ok && json.success) {
+        onNotify('নতুন অফলাইন ব্যাচ স্থায়ীভাবে যুক্ত হয়েছে!');
+        setNewBatch({ name: '', branch: '', room: '', instructor: '', schedule: '', capacity: 40, monthlyFee: 0 });
+        await loadOverview(true);
+        onRefreshPublic();
+      } else {
+        onNotify(json.message || 'ব্যাচ যোগ করা যায়নি।');
+      }
+    } catch {
+      onNotify('সার্ভার ত্রুটি হয়েছে।');
     }
+  };
+
+  const addDraftQuestion = () => {
+    if (!newExam.qText.trim() || !newExam.opt0.trim() || !newExam.opt1.trim()) {
+      onNotify('প্রশ্ন ও কমপক্ষে ২টি অপশন লিখুন।');
+      return;
+    }
+    const qItem: ExamQuestion = {
+      id: `q-${Date.now()}-${draftExamQuestions.length + 1}`,
+      question: newExam.qText.trim(),
+      options: [newExam.opt0.trim(), newExam.opt1.trim(), newExam.opt2.trim() || '—', newExam.opt3.trim() || '—'],
+      correctIndex: Number(newExam.correctIndex),
+    };
+    setDraftExamQuestions((prev) => [...prev, qItem]);
+    setNewExam((prev) => ({ ...prev, qText: '', opt0: '', opt1: '', opt2: '', opt3: '', correctIndex: 0 }));
+    onNotify(`প্রশ্ন #${draftExamQuestions.length + 1} তালিকায় যুক্ত হয়েছে!`);
   };
 
   const addExam = async (e: React.FormEvent) => {
     e.preventDefault();
-    const questions = newExam.qText
-      ? [{
-          id: `q-${Date.now()}`,
-          question: newExam.qText,
-          options: [newExam.opt0, newExam.opt1, newExam.opt2, newExam.opt3],
+    try {
+      const combinedQuestions: ExamQuestion[] = [...draftExamQuestions];
+      if (newExam.qText.trim() && newExam.opt0.trim() && newExam.opt1.trim()) {
+        combinedQuestions.push({
+          id: `q-${Date.now()}-${combinedQuestions.length + 1}`,
+          question: newExam.qText.trim(),
+          options: [newExam.opt0.trim(), newExam.opt1.trim(), newExam.opt2.trim() || '—', newExam.opt3.trim() || '—'],
           correctIndex: Number(newExam.correctIndex),
-        }]
-      : [];
-    const res = await fetch('/api/teacher/exams', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${authToken}` },
-      body: JSON.stringify({
-        title: newExam.title,
-        subject: newExam.subject,
-        totalMarks: newExam.totalMarks,
-        durationMinutes: newExam.durationMinutes,
-        questions,
-      }),
-    });
-    const json = await res.json();
-    if (json.success) {
-      onNotify('নতুন পরীক্ষা যুক্ত হয়েছে!');
-      setNewExam({ title: '', subject: '', totalMarks: 10, durationMinutes: 20, qText: '', opt0: '', opt1: '', opt2: '', opt3: '', correctIndex: 0 });
-      loadOverview();
-      onRefreshPublic();
+        });
+      }
+      if (combinedQuestions.length === 0) {
+        onNotify('কমপক্ষে একটি MCQ প্রশ্ন যুক্ত করুন।');
+        return;
+      }
+      const res = await fetch('/api/teacher/exams', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${authToken}` },
+        body: JSON.stringify({
+          title: newExam.title,
+          subject: newExam.subject,
+          totalMarks: newExam.totalMarks || combinedQuestions.length,
+          durationMinutes: newExam.durationMinutes,
+          questions: combinedQuestions,
+        }),
+      });
+      const json = await res.json();
+      if (res.ok && json.success) {
+        onNotify('নতুন পরীক্ষা স্থায়ীভাবে প্রকাশিত হয়েছে!');
+        setNewExam({ title: '', subject: '', totalMarks: 10, durationMinutes: 20, qText: '', opt0: '', opt1: '', opt2: '', opt3: '', correctIndex: 0 });
+        setDraftExamQuestions([]);
+        await loadOverview(true);
+        onRefreshPublic();
+      } else {
+        onNotify(json.message || 'পরীক্ষা তৈরি করা যায়নি।');
+      }
+    } catch {
+      onNotify('সার্ভার ত্রুটি হয়েছে।');
+    }
+  };
+
+  const deleteExam = async (examId: string) => {
+    try {
+      const res = await fetch(`/api/admin/exams/${examId}`, {
+        method: 'DELETE',
+        headers: { Authorization: `Bearer ${authToken}` },
+      });
+      const json = await res.json();
+      if (res.ok && json.success) {
+        await deleteCloudItem('exams', examId);
+        await deleteCloudItem('exam_answer_keys', examId);
+        onNotify('পরীক্ষাটি মুছে ফেলা হয়েছে।');
+        await loadOverview(true);
+        onRefreshPublic();
+      } else {
+        onNotify(json.message || 'পরীক্ষা মুছা যায়নি।');
+      }
+    } catch {
+      onNotify('সার্ভার ত্রুটি হয়েছে।');
     }
   };
 
   const verifyPayment = async (id: string, status: 'Verified' | 'Rejected') => {
-    await fetch(`/api/admin/payments/${id}/verify`, {
-      method: 'PUT',
-      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${authToken}` },
-      body: JSON.stringify({ status }),
-    });
-    onNotify(`পেমেন্ট ${status === 'Verified' ? 'অনুমোদিত' : 'বাতিল'} হয়েছে।`);
-    loadOverview();
+    try {
+      const res = await fetch(`/api/admin/payments/${id}/verify`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${authToken}` },
+        body: JSON.stringify({ status }),
+      });
+      const json = await res.json();
+      if (res.ok && json.success) {
+        onNotify(`পেমেন্ট ${status === 'Verified' ? 'অনুমোদিত' : 'বাতিল'} হয়েছে।`);
+        await loadOverview(true);
+        onRefreshPublic();
+      } else {
+        onNotify(json.message || 'পেমেন্ট আপডেট করা যায়নি।');
+      }
+    } catch {
+      onNotify('সার্ভার ত্রুটি হয়েছে।');
+    }
   };
 
   const approveCourse = async (id: string, status: 'Published' | 'Rejected') => {
-    await fetch(`/api/admin/courses/${id}/status`, {
-      method: 'PUT',
-      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${authToken}` },
-      body: JSON.stringify({ status }),
-    });
-    loadOverview();
-    onRefreshPublic();
+    try {
+      const res = await fetch(`/api/admin/courses/${id}/status`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${authToken}` },
+        body: JSON.stringify({ status }),
+      });
+      const json = await res.json();
+      if (res.ok && json.success) {
+        onNotify(`কোর্স ${status === 'Published' ? 'অনুমোদিত' : 'বাতিল'} হয়েছে।`);
+        await loadOverview(true);
+        onRefreshPublic();
+      } else {
+        onNotify(json.message || 'কোর্স আপডেট করা যায়নি।');
+      }
+    } catch {
+      onNotify('সার্ভার ত্রুটি হয়েছে।');
+    }
   };
 
   const approveBook = async (id: string, status: 'Published' | 'Rejected') => {
-    await fetch(`/api/admin/books/${id}/status`, {
-      method: 'PUT',
-      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${authToken}` },
-      body: JSON.stringify({ status }),
-    });
-    loadOverview();
-    onRefreshPublic();
+    try {
+      const res = await fetch(`/api/admin/books/${id}/status`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${authToken}` },
+        body: JSON.stringify({ status }),
+      });
+      const json = await res.json();
+      if (res.ok && json.success) {
+        onNotify(`বই ${status === 'Published' ? 'অনুমোদিত' : 'বাতিল'} হয়েছে।`);
+        await loadOverview(true);
+        onRefreshPublic();
+      } else {
+        onNotify(json.message || 'বই আপডেট করা যায়নি।');
+      }
+    } catch {
+      onNotify('সার্ভার ত্রুটি হয়েছে।');
+    }
   };
 
   const sendNotification = async (e: React.FormEvent) => {
     e.preventDefault();
-    const res = await fetch('/api/admin/notifications', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${authToken}` },
-      body: JSON.stringify(newNotif),
-    });
-    const json = await res.json();
-    if (json.success) {
-      onNotify('নোটিশ পাঠানো হয়েছে!');
-      setNewNotif({ title: '', message: '', audience: 'All' });
-      loadOverview();
-      onRefreshPublic();
+    try {
+      const res = await fetch('/api/admin/notifications', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${authToken}` },
+        body: JSON.stringify(newNotif),
+      });
+      const json = await res.json();
+      if (res.ok && json.success) {
+        onNotify('নোটিশ স্থায়ীভাবে পাঠানো হয়েছে!');
+        setNewNotif({ title: '', message: '', audience: 'All' });
+        await loadOverview(true);
+        onRefreshPublic();
+      } else {
+        onNotify(json.message || 'নোটিশ পাঠানো যায়নি।');
+      }
+    } catch {
+      onNotify('সার্ভার ত্রুটি হয়েছে।');
+    }
+  };
+
+  const deleteNotification = async (notifId: string) => {
+    try {
+      const res = await fetch(`/api/admin/notifications/${notifId}`, {
+        method: 'DELETE',
+        headers: { Authorization: `Bearer ${authToken}` },
+      });
+      const json = await res.json();
+      if (res.ok && json.success) {
+        await deleteCloudItem('notifications', notifId);
+        onNotify('নোটিশ মুছে ফেলা হয়েছে।');
+        await loadOverview(true);
+        onRefreshPublic();
+      } else {
+        onNotify(json.message || 'নোটিশ মুছা যায়নি।');
+      }
+    } catch {
+      onNotify('সার্ভার ত্রুটি হয়েছে।');
+    }
+  };
+
+  const updateInquiryStatus = async (inqId: string, status: 'New' | 'Contacted' | 'Resolved') => {
+    try {
+      const adminNote = inquiryNotes[inqId] !== undefined ? inquiryNotes[inqId] : undefined;
+      const res = await fetch(`/api/admin/inquiries/${inqId}`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${authToken}` },
+        body: JSON.stringify({ status, ...(adminNote !== undefined ? { adminNote } : {}) }),
+      });
+      const json = await res.json();
+      if (res.ok && json.success) {
+        onNotify('গ্রাহকের তথ্যের স্ট্যাটাস আপডেট হয়েছে!');
+        await loadOverview(true);
+      } else {
+        onNotify(json.message || 'আপডেট করা যায়নি।');
+      }
+    } catch {
+      onNotify('সার্ভার ত্রুটি হয়েছে।');
+    }
+  };
+
+  const deleteInquiry = async (inqId: string) => {
+    try {
+      const res = await fetch(`/api/admin/inquiries/${inqId}`, {
+        method: 'DELETE',
+        headers: { Authorization: `Bearer ${authToken}` },
+      });
+      const json = await res.json();
+      if (res.ok && json.success) {
+        await deleteCloudItem('customer_inquiries', inqId);
+        onNotify('গ্রাহকের তথ্য মুছে ফেলা হয়েছে।');
+        await loadOverview(true);
+      } else {
+        onNotify(json.message || 'তথ্য মুছা যায়নি।');
+      }
+    } catch {
+      onNotify('সার্ভার ত্রুটি হয়েছে।');
     }
   };
 
   const saveSettings = async (e: React.FormEvent) => {
     e.preventDefault();
-    const res = await fetch('/api/admin/settings', {
-      method: 'PUT',
-      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${authToken}` },
-      body: JSON.stringify(settingsForm),
-    });
-    const json = await res.json();
-    if (json.success) {
-      onNotify('অ্যাকাডেমি সেটিংস ও যোগাযোগের তথ্য সংরক্ষিত হয়েছে!');
-      loadOverview();
-      onRefreshPublic();
+    try {
+      const res = await fetch('/api/admin/settings', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${authToken}` },
+        body: JSON.stringify(settingsForm),
+      });
+      const json = await res.json();
+      if (res.ok && json.success) {
+        onNotify('অ্যাকাডেমি সেটিংস ও যোগাযোগের তথ্য স্থায়ীভাবে সংরক্ষিত হয়েছে!');
+        await loadOverview(true);
+        onRefreshPublic();
+      } else {
+        onNotify(json.message || 'সেটিংস সংরক্ষণ ব্যর্থ হয়েছে।');
+      }
+    } catch {
+      onNotify('সার্ভার ত্রুটি হয়েছে।');
     }
   };
 
-  const handleFileUpdate = async (e: React.ChangeEvent<HTMLInputElement>, field: 'logo' | 'heroCover') => {
+  const handleFileUpdate = async (e: React.ChangeEvent<HTMLInputElement>, field: 'logo' | 'heroCover' | 'maleTeacherAvatar' | 'femaleTeacherAvatar') => {
     const file = e.target.files?.[0];
     if (!file || !settingsForm) return;
-    const dataUrl = await readFileAsDataUrl(file);
+    const dataUrl = await compressImageFileToDataUrl(file);
     setSettingsForm({ ...settingsForm, [field]: dataUrl });
+  };
+
+  const deletePost = async (postId: string) => {
+    try {
+      const res = await fetch(`/api/posts/${postId}`, {
+        method: 'DELETE',
+        headers: { Authorization: `Bearer ${authToken}` },
+      });
+      const json = await res.json();
+      if (res.ok && json.success) {
+        await deleteCloudItem('posts', postId);
+        onNotify('আর্টিকেল/ব্লগ মুছে ফেলা হয়েছে।');
+        await loadOverview(true);
+        onRefreshPublic();
+      } else {
+        onNotify(json.message || 'পোস্ট মুছা যায়নি।');
+      }
+    } catch {
+      onNotify('সার্ভার ত্রুটি হয়েছে।');
+    }
+  };
+
+  // Student Skills Admin actions
+  const updateAdminSkill = async (
+    id: string,
+    payload: {
+      moderationStatus?: string;
+      moderationNote?: string;
+      featured?: boolean;
+      title?: string;
+      categoryGroupId?: string;
+      specificSkill?: string;
+      description?: string;
+    },
+    successMsg: string
+  ) => {
+    try {
+      const res = await fetch(`/api/admin/skills/${id}`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${authToken}` },
+        body: JSON.stringify(payload),
+      });
+      const json = await res.json();
+      if (res.ok && json.success) {
+        onNotify(successMsg);
+        await loadOverview(true);
+        onRefreshPublic();
+      } else {
+        onNotify(json.message || 'আপডেট করা যায়নি।');
+      }
+    } catch {
+      onNotify('সার্ভার ত্রুটি হয়েছে।');
+    }
+  };
+
+  const deleteAdminSkill = async (id: string) => {
+    try {
+      const res = await fetch(`/api/admin/skills/${id}`, {
+        method: 'DELETE',
+        headers: { Authorization: `Bearer ${authToken}` },
+      });
+      const json = await res.json();
+      if (res.ok && json.success) {
+        await deleteCloudItem('skill_submissions', id);
+        setConfirmDeleteSkillId(null);
+        onNotify('শিক্ষার্থীর কাজটি স্থায়ীভাবে মুছে ফেলা হয়েছে।');
+        await loadOverview(true);
+        onRefreshPublic();
+      } else {
+        onNotify(json.message || 'কাজটি মুছা যায়নি।');
+      }
+    } catch {
+      onNotify('সার্ভার ত্রুটি হয়েছে।');
+    }
+  };
+
+  const createSkillCategory = async (e: React.FormEvent) => {
+    e.preventDefault();
+    try {
+      const res = await fetch('/api/admin/skill-categories', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${authToken}` },
+        body: JSON.stringify(newCategoryForm),
+      });
+      const json = await res.json();
+      if (res.ok && json.success) {
+        onNotify('নতুন দক্ষতা ক্যাটাগরি যোগ করা হয়েছে!');
+        setNewCategoryForm({ nameBn: '', nameEn: '', skills: '' });
+        await loadOverview(true);
+        onRefreshPublic();
+      } else {
+        onNotify(json.message || 'ক্যাটাগরি যোগ করা যায়নি।');
+      }
+    } catch {
+      onNotify('সার্ভার ত্রুটি হয়েছে।');
+    }
+  };
+
+  const addSkillToGroup = async (groupId: string) => {
+    const skillName = (addSkillDrafts[groupId] || '').trim();
+    if (!skillName) return;
+    try {
+      const res = await fetch(`/api/admin/skill-categories/${groupId}`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${authToken}` },
+        body: JSON.stringify({ addSkill: skillName }),
+      });
+      const json = await res.json();
+      if (res.ok && json.success) {
+        setAddSkillDrafts((prev) => ({ ...prev, [groupId]: '' }));
+        onNotify(`"${skillName}" দক্ষতা ক্যাটাগরিতে যুক্ত হয়েছে।`);
+        await loadOverview(true);
+        onRefreshPublic();
+      } else {
+        onNotify(json.message || 'দক্ষতা যুক্ত করা যায়নি।');
+      }
+    } catch {
+      onNotify('সার্ভার ত্রুটি হয়েছে।');
+    }
+  };
+
+  const reviewCustomSkillRequest = async (id: string, status: 'Approved' | 'Rejected') => {
+    try {
+      const res = await fetch(`/api/admin/custom-skill-requests/${id}`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${authToken}` },
+        body: JSON.stringify({ status }),
+      });
+      const json = await res.json();
+      if (res.ok && json.success) {
+        onNotify(status === 'Approved' ? 'কাস্টম দক্ষতার আবেদন অনুমোদিত ও ক্যাটাগরিতে যুক্ত হয়েছে!' : 'আবেদন বাতিল করা হয়েছে।');
+        await loadOverview(true);
+        onRefreshPublic();
+      } else {
+        onNotify(json.message || 'আবেদন আপডেট করা যায়নি।');
+      }
+    } catch {
+      onNotify('সার্ভার ত্রুটি হয়েছে।');
+    }
+  };
+
+  const reviewSkillReport = async (id: string, status: 'Reviewed' | 'Dismissed', removeSubmission = false) => {
+    try {
+      const res = await fetch(`/api/admin/skill-reports/${id}`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${authToken}` },
+        body: JSON.stringify({ status, removeSubmission }),
+      });
+      const json = await res.json();
+      if (res.ok && json.success) {
+        onNotify(removeSubmission ? 'রিপোর্ট যাচাই করে পোস্টটি স্থগিত করা হয়েছে।' : 'রিপোর্ট আপডেট করা হয়েছে।');
+        await loadOverview(true);
+        onRefreshPublic();
+      } else {
+        onNotify(json.message || 'রিপোর্ট আপডেট করা যায়নি।');
+      }
+    } catch {
+      onNotify('সার্ভার ত্রুটি হয়েছে।');
+    }
   };
 
   const totalRevenue = (data.payments as Payment[])
     .filter((p) => p.status === 'Verified')
     .reduce((acc, p) => acc + (p.amount || 0), 0);
+
+  const inquiriesList = (data.customerInquiries || []) as CustomerInquiry[];
+  const newInquiriesCount = inquiriesList.filter((i) => i.status === 'New').length;
+
+  const downloadJsonBackup = () => {
+    const blob = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `excellence-backup-${new Date().toISOString().split('T')[0]}.json`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(url);
+    onNotify('সম্পূর্ণ ওয়েবসাইটের ব্যাকআপ ফাইল ডাউনলোড হয়েছে!');
+  };
+
+  const restoreJsonBackup = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    try {
+      const text = await file.text();
+      const parsed = JSON.parse(text);
+      const res = await fetch('/api/admin/restore-from-cloud', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${authToken}` },
+        body: JSON.stringify({ ...parsed, replace: true }),
+      });
+      const json = await res.json();
+      if (res.ok && json.success) {
+        onNotify('ব্যাকআপ ফাইল থেকে সকল তথ্য সফলভাবে পুনরুদ্ধার করা হয়েছে!');
+        await loadOverview(true);
+        onRefreshPublic();
+      } else {
+        onNotify(json.message || 'ব্যাকআপ রিস্টোর করা যায়নি।');
+      }
+    } catch {
+      onNotify('সঠিক JSON ব্যাকআপ ফাইল নির্বাচন করুন।');
+    }
+  };
 
   return (
     <div className="space-y-8">
@@ -276,29 +1022,102 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
             <ShieldCheck className="w-7 h-7 text-sky-500" /> সুপার অ্যাডমিন কন্ট্রোল সেন্টার
           </h2>
           <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
-            অনুমোদিত অ্যাডমিন: {currentUser.email} · সকল শিক্ষার্থী, শিক্ষক, বই, ব্রাঞ্চ ও পেমেন্ট নিয়ন্ত্রণ
+            অনুমোদিত অ্যাডমিন: {currentUser.email} · সকল শিক্ষার্থী, শিক্ষক, বই, ব্রাঞ্চ, গ্রাহক তথ্য ও পেমেন্ট নিয়ন্ত্রণ
           </p>
         </div>
-        <button
-          onClick={onOpenReaderApp}
-          className="px-4 py-2.5 rounded-xl bg-amber-500 hover:bg-amber-600 text-slate-950 font-bold text-xs inline-flex items-center gap-2 whitespace-nowrap self-start"
-        >
-          <BookOpenCheck className="w-4 h-4" /> 'একাডেমিক পড়ার বাহিরে' বই যোগ করুন
-        </button>
+        <div className="flex flex-wrap gap-2">
+          <button
+            onClick={() => setSection('settings')}
+            className="px-4 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-xs inline-flex items-center gap-2 whitespace-nowrap"
+          >
+            <Smartphone className="w-4 h-4" /> বইয়ের অ্যাপে প্রবেশ করুন (লিংক সেট করুন)
+          </button>
+          <button
+            onClick={onOpenReaderApp}
+            className="px-4 py-2.5 rounded-xl bg-amber-500 hover:bg-amber-600 text-slate-950 font-bold text-xs inline-flex items-center gap-2 whitespace-nowrap"
+          >
+            <BookOpenCheck className="w-4 h-4" /> 'একাডেমিক পড়ার বাহিরে' বই যোগ করুন
+          </button>
+        </div>
+      </div>
+
+      {/* Permanent Cloud Storage Status & Backup Bar */}
+      <div
+        className={`rounded-2xl border p-4 flex flex-col md:flex-row md:items-center justify-between gap-4 ${
+          cloudReady
+            ? 'border-emerald-500/30 bg-emerald-500/10'
+            : 'border-amber-500/30 bg-amber-500/10'
+        }`}
+      >
+        <div className="flex items-start gap-3">
+          {cloudReady ? (
+            <Cloud className="w-6 h-6 text-emerald-500 shrink-0 mt-0.5" />
+          ) : (
+            <CloudOff className="w-6 h-6 text-amber-500 shrink-0 mt-0.5" />
+          )}
+          <div>
+            <h4 className="font-extrabold text-sm text-slate-900 dark:text-white">
+              {cloudReady
+                ? 'স্থায়ী Google ক্লাউড ডেটাবেজ সক্রিয় রয়েছে'
+                : 'স্থায়ী Google ক্লাউড সিঙ্ক সংযুক্ত করুন (অবশ্য করণীয়)'}
+            </h4>
+            <p className="text-xs text-slate-600 dark:text-slate-300 mt-0.5">
+              {cloudReady
+                ? `আপনি যেকোনো কোর্স, বই, পোশাক বা সেটিংস যোগ করলে এবং গ্রাহকের সব তথ্য স্থায়ীভাবে Firestore ক্লাউডে সংরক্ষিত থাকবে${lastSyncedAt ? ` (সর্বশেষ সিঙ্ক: ${lastSyncedAt})` : ''}।`
+                : 'সার্ভার রিস্টার্ট হলেও যেন অ্যাডমিনের কোনো তথ্য বা গ্রাহকের তথ্য কখনোই মুছে না যায়, তার জন্য একবার আপনার অ্যাডমিন Google অ্যাকাউন্ট (mdy271290@gmail.com) কানেক্ট করুন।'}
+            </p>
+          </div>
+        </div>
+        <div className="flex flex-wrap items-center gap-2 shrink-0">
+          {!cloudReady ? (
+            <button
+              type="button"
+              disabled={cloudSyncing}
+              onClick={connectGoogleCloudSync}
+              className="px-4 py-2.5 rounded-xl bg-amber-500 hover:bg-amber-600 text-slate-950 font-extrabold text-xs inline-flex items-center gap-2"
+            >
+              <Cloud className="w-4 h-4" />
+              <span>{cloudSyncing ? 'সংযোগ হচ্ছে...' : 'Google ক্লাউড সিঙ্ক চালু করুন'}</span>
+            </button>
+          ) : (
+            <button
+              type="button"
+              disabled={cloudSyncing}
+              onClick={manualCloudBackup}
+              className="px-4 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-xs inline-flex items-center gap-2"
+            >
+              <RefreshCw className={`w-4 h-4 ${cloudSyncing ? 'animate-spin' : ''}`} />
+              <span>{cloudSyncing ? 'সিঙ্ক হচ্ছে...' : 'ক্লাউডে ব্যাকআপ সিঙ্ক করুন'}</span>
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={downloadJsonBackup}
+            className="px-3.5 py-2.5 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs font-bold inline-flex items-center gap-1.5"
+          >
+            <Download className="w-4 h-4 text-sky-500" /> JSON ব্যাকআপ
+          </button>
+        </div>
       </div>
 
       {/* Section Nav */}
       <div className="flex flex-wrap gap-2">
         {[
           { id: 'overview', label: 'ওভারভিউ' },
+          { id: 'inquiries', label: `গ্রাহক তথ্য ও যোগাযোগ (${inquiriesList.length}${newInquiriesCount > 0 ? ` · ${newInquiriesCount} নতুন` : ''})` },
           { id: 'users', label: `শিক্ষার্থী ও রোল (${data.users.length})` },
+          { id: 'student-skills', label: `Student Skills Management (${(data.skillSubmissions || []).length})` },
+          { id: 'entertainment', label: `Knowledge & Entertainment Management (${(data.entertainmentVideos || []).length})` },
           { id: 'courses', label: `কোর্স (${data.courses.length})` },
+          { id: 'video-classes', label: `গুরুত্বপূর্ণ ভিডিও ক্লাস (${(data.videoClasses || []).length})` },
           { id: 'books', label: `একাডেমিক বই (${data.academicBooks.length})` },
+          { id: 'cloth-store', label: `ক্লোথ স্টোর (${(data.clothProducts || []).length})` },
           { id: 'resources', label: `ফ্রি রিসোর্স (${data.resources.length})` },
+          { id: 'articles', label: `আর্টিকেল ও ব্লগ (${(data.posts || []).length})` },
           { id: 'offline', label: `অফলাইন ব্রাঞ্চ (${data.offlineBranches.length})` },
           { id: 'exams', label: `পরীক্ষা (${data.exams.length})` },
-          { id: 'payments', label: `পেমেন্ট (${data.payments.length})` },
-          { id: 'settings', label: 'অ্যাকাডেমি সেটিংস ও কভার' },
+          { id: 'payments', label: `পেমেন্ট ও অর্ডার (${data.payments.length})` },
+          { id: 'settings', label: 'অ্যাকাডেমি সেটিংস ও বইয়ের অ্যাপ লিংক' },
           { id: 'logs', label: 'অ্যাক্টিভিটি লগ' },
         ].map((tab) => (
           <button
@@ -341,6 +1160,133 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
             </div>
             <button type="submit" className="px-5 py-2.5 rounded-xl bg-sky-600 text-white text-xs font-bold">নোটিশ প্রকাশ করুন</button>
           </form>
+
+          {(data.notifications || []).length > 0 && (
+            <div className="rounded-3xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-6 space-y-3">
+              <h3 className="font-bold text-base">প্রকাশিত নোটিশসমূহ</h3>
+              {(data.notifications as NotificationItem[]).map((n) => (
+                <div key={n.id} className="p-3.5 rounded-2xl border border-slate-200 dark:border-slate-800 flex items-center justify-between gap-4 text-xs">
+                  <div>
+                    <p className="font-bold text-sm">{n.title}</p>
+                    <p className="text-slate-500 mt-0.5">{n.message} · {n.date}</p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => deleteNotification(n.id)}
+                    className="p-2 text-rose-500 hover:bg-rose-500/10 rounded-lg shrink-0"
+                    aria-label="নোটিশ মুছুন"
+                  >
+                    <Trash2 className="w-4 h-4" />
+                  </button>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* CUSTOMER INQUIRIES */}
+      {section === 'inquiries' && (
+        <div className="rounded-3xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-6 space-y-4">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div>
+              <h3 className="font-bold text-lg flex items-center gap-2">
+                <MessageSquare className="w-5 h-5 text-sky-500" /> গ্রাহকদের প্রেরিত সকল তথ্য ও যোগাযোগ ({inquiriesList.length})
+              </h3>
+              <p className="text-xs text-slate-500 mt-1">
+                গ্রাহক, অভিভাবক বা শিক্ষার্থীরা ওয়েবসাইটের ফর্ম বা ক্লোথ অর্ডার থেকে যে তথ্য দেন তা এখানে স্থায়ীভাবে সংরক্ষিত থাকে।
+              </p>
+            </div>
+          </div>
+
+          {inquiriesList.length === 0 ? (
+            <div className="p-10 rounded-2xl border border-dashed border-slate-300 dark:border-slate-700 text-center text-sm text-slate-500">
+              এখনো কোনো গ্রাহকের তথ্য বা বার্তা জমা পড়েনি।
+            </div>
+          ) : (
+            <div className="space-y-4">
+              {inquiriesList.map((inq) => (
+                <div key={inq.id} className="p-5 rounded-2xl border border-slate-200 dark:border-slate-800 bg-slate-50/50 dark:bg-slate-950/60 space-y-3">
+                  <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-3">
+                    <div className="space-y-1">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="font-extrabold text-base text-slate-900 dark:text-white">{inq.name}</span>
+                        <span className="px-2.5 py-0.5 rounded-lg bg-sky-500/15 text-sky-600 dark:text-sky-400 text-[11px] font-bold">
+                          {inq.inquiryType}
+                        </span>
+                        <span
+                          className={`px-2.5 py-0.5 rounded-lg text-[11px] font-extrabold ${
+                            inq.status === 'Resolved'
+                              ? 'bg-emerald-500/15 text-emerald-600'
+                              : inq.status === 'Contacted'
+                              ? 'bg-amber-500/15 text-amber-600'
+                              : 'bg-rose-500/15 text-rose-600'
+                          }`}
+                        >
+                          {inq.status === 'New' ? 'নতুন' : inq.status === 'Contacted' ? 'যোগাযোগকৃত' : 'সমাধান হয়েছে'}
+                        </span>
+                      </div>
+                      <div className="flex flex-wrap items-center gap-4 text-xs text-slate-600 dark:text-slate-300">
+                        <span className="inline-flex items-center gap-1 font-bold">
+                          <Phone className="w-3.5 h-3.5 text-emerald-500" /> {inq.phone}
+                        </span>
+                        {inq.email && (
+                          <span className="inline-flex items-center gap-1">
+                            <Mail className="w-3.5 h-3.5 text-sky-500" /> {inq.email}
+                          </span>
+                        )}
+                        <span className="text-slate-400">{inq.date}</span>
+                      </div>
+                      {inq.subject && <p className="text-xs font-bold text-slate-700 dark:text-slate-200 pt-1">বিষয়: {inq.subject}</p>}
+                      <p className="text-sm text-slate-700 dark:text-slate-200 whitespace-pre-line pt-1">{inq.message}</p>
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-2 shrink-0">
+                      <button
+                        type="button"
+                        onClick={() => updateInquiryStatus(inq.id, 'Contacted')}
+                        className="px-3 py-1.5 rounded-xl bg-amber-500 text-slate-950 text-xs font-bold"
+                      >
+                        যোগাযোগ করা হয়েছে
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => updateInquiryStatus(inq.id, 'Resolved')}
+                        className="px-3 py-1.5 rounded-xl bg-emerald-600 text-white text-xs font-bold inline-flex items-center gap-1"
+                      >
+                        <CheckCircle2 className="w-3.5 h-3.5" /> সম্পন্ন
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => deleteInquiry(inq.id)}
+                        className="p-2 text-rose-500 hover:bg-rose-500/10 rounded-lg"
+                        aria-label="তথ্য মুছুন"
+                      >
+                        <Trash2 className="w-4 h-4" />
+                      </button>
+                    </div>
+                  </div>
+
+                  <div className="flex flex-col sm:flex-row gap-2 pt-2 border-t border-slate-200/70 dark:border-slate-800">
+                    <input
+                      type="text"
+                      value={inquiryNotes[inq.id] !== undefined ? inquiryNotes[inq.id] : inq.adminNote || ''}
+                      onChange={(e) => setInquiryNotes((prev) => ({ ...prev, [inq.id]: e.target.value }))}
+                      placeholder="অ্যাডমিন নোট লিখুন (যেমন: কল করে বিস্তারিত জানানো হয়েছে)..."
+                      className="flex-1 px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 text-xs"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => updateInquiryStatus(inq.id, inq.status)}
+                      className="px-4 py-2 rounded-xl bg-slate-800 dark:bg-sky-600 text-white text-xs font-bold"
+                    >
+                      নোট সংরক্ষণ করুন
+                    </button>
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
         </div>
       )}
 
@@ -397,6 +1343,534 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         </div>
       )}
 
+      {/* STUDENT SKILLS MANAGEMENT */}
+      {section === 'student-skills' && (() => {
+        const allWorks = (data.skillSubmissions || []) as SkillSubmission[];
+        const skillCats = (data.skillCategories || []) as SkillCategoryGroup[];
+        const customRequests = (data.customSkillRequests || []) as CustomSkillRequest[];
+        const reports = (data.skillReports || []) as SkillReport[];
+
+        const pendingCount = allWorks.filter((w) => w.moderationStatus === 'Pending').length;
+        const approvedCount = allWorks.filter((w) => w.moderationStatus === 'Approved').length;
+        const featuredCount = allWorks.filter((w) => w.featured).length;
+        const pendingRequestsCount = customRequests.filter((r) => r.status === 'Pending').length;
+        const openReportsCount = reports.filter((r) => r.status === 'Open').length;
+
+        const filteredWorks = allWorks.filter((w) => {
+          const matchStatus = skillStatusFilter === 'All' || w.moderationStatus === skillStatusFilter;
+          const q = skillSearch.trim().toLowerCase();
+          const matchQ =
+            !q ||
+            w.title.toLowerCase().includes(q) ||
+            w.ownerName.toLowerCase().includes(q) ||
+            w.specificSkill.toLowerCase().includes(q) ||
+            w.categoryName.toLowerCase().includes(q);
+          return matchStatus && matchQ;
+        });
+
+        // Per-student stats
+        const studentStatsMap = new Map<string, { name: string; total: number; approved: number; pending: number; views: number }>();
+        allWorks.forEach((w) => {
+          const prev = studentStatsMap.get(w.ownerId) || {
+            name: w.ownerName,
+            total: 0,
+            approved: 0,
+            pending: 0,
+            views: 0,
+          };
+          prev.total += 1;
+          if (w.moderationStatus === 'Approved') prev.approved += 1;
+          if (w.moderationStatus === 'Pending') prev.pending += 1;
+          prev.views += w.views || 0;
+          studentStatsMap.set(w.ownerId, prev);
+        });
+        const studentStatsList = Array.from(studentStatsMap.entries());
+
+        return (
+          <div className="space-y-6">
+            {/* Summary Metrics */}
+            <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3">
+              {[
+                { label: 'মোট কাজ', value: allWorks.length, cls: 'text-slate-900 dark:text-white' },
+                { label: 'অপেক্ষমাণ (Pending)', value: pendingCount, cls: 'text-amber-600 dark:text-amber-400' },
+                { label: 'অনুমোদিত', value: approvedCount, cls: 'text-emerald-600 dark:text-emerald-400' },
+                { label: 'নির্বাচিত (Featured)', value: featuredCount, cls: 'text-sky-600 dark:text-sky-400' },
+                { label: 'নতুন দক্ষতা আবেদন', value: pendingRequestsCount, cls: 'text-indigo-600 dark:text-indigo-400' },
+                { label: 'খোলা রিপোর্ট', value: openReportsCount, cls: 'text-rose-600 dark:text-rose-400' },
+              ].map((stat, idx) => (
+                <div key={idx} className="p-4 rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900">
+                  <p className={`text-2xl font-extrabold tabular-nums ${stat.cls}`}>{stat.value}</p>
+                  <p className="text-[11px] text-slate-500 mt-1">{stat.label}</p>
+                </div>
+              ))}
+            </div>
+
+            {/* Sub-section navigation */}
+            <div className="flex flex-wrap gap-2">
+              {[
+                { id: 'works', label: `কাজ অনুমোদন ও মডারেশন (${allWorks.length})` },
+                { id: 'categories', label: `ক্যাটাগরি ও দক্ষতা আবেদন (${pendingRequestsCount})` },
+                { id: 'reports', label: `রিপোর্ট পর্যালোচনা (${openReportsCount})` },
+                { id: 'stats', label: `শিক্ষার্থীভিত্তিক পরিসংখ্যান (${studentStatsList.length})` },
+              ].map((t) => (
+                <button
+                  key={t.id}
+                  type="button"
+                  onClick={() => setSkillSubTab(t.id as any)}
+                  className={`px-4 py-2 rounded-xl text-xs font-bold transition min-h-[40px] ${
+                    skillSubTab === t.id
+                      ? 'bg-slate-900 dark:bg-sky-600 text-white'
+                      : 'bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 text-slate-700 dark:text-slate-300'
+                  }`}
+                >
+                  {t.label}
+                </button>
+              ))}
+            </div>
+
+            {/* SUB-TAB 1: WORKS MODERATION */}
+            {skillSubTab === 'works' && (
+              <div className="space-y-4">
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                  <div className="flex flex-wrap gap-1.5">
+                    {['All', 'Pending', 'Approved', 'Rejected', 'Draft', 'Archived'].map((st) => (
+                      <button
+                        key={st}
+                        type="button"
+                        onClick={() => setSkillStatusFilter(st)}
+                        className={`px-3 py-1.5 rounded-xl text-xs font-bold min-h-[36px] ${
+                          skillStatusFilter === st
+                            ? 'bg-sky-600 text-white'
+                            : 'bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 text-slate-600 dark:text-slate-300'
+                        }`}
+                      >
+                        {st === 'All' ? 'সব' : st}
+                      </button>
+                    ))}
+                  </div>
+                  <div className="relative w-full sm:w-72">
+                    <Search className="w-4 h-4 text-slate-400 absolute left-3 top-2.5" />
+                    <input
+                      type="text"
+                      value={skillSearch}
+                      onChange={(e) => setSkillSearch(e.target.value)}
+                      placeholder="শিক্ষার্থী, শিরোনাম বা দক্ষতা খুঁজুন..."
+                      className="w-full pl-9 pr-3 py-2 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 text-xs"
+                    />
+                  </div>
+                </div>
+
+                {filteredWorks.length === 0 ? (
+                  <div className="rounded-3xl border border-dashed border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 p-10 text-center text-sm text-slate-500">
+                    এই ফিল্টারে কোনো শিক্ষার্থীর কাজ পাওয়া যায়নি।
+                  </div>
+                ) : (
+                  <div className="space-y-4">
+                    {filteredWorks.map((sub) => (
+                      <div key={sub.id} className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-5 space-y-4">
+                        <div className="flex flex-col md:flex-row gap-4 justify-between">
+                          <div className="flex gap-4 min-w-0">
+                            {sub.coverImage && isSafeUrl(sub.coverImage) && (
+                              <img src={sub.coverImage} alt={sub.title} className="w-24 h-20 rounded-xl object-cover shrink-0 border border-slate-200 dark:border-slate-800" />
+                            )}
+                            <div className="space-y-1 min-w-0">
+                              <div className="flex flex-wrap items-center gap-2 text-[11px]">
+                                <span className="font-bold text-sky-600 dark:text-sky-400">{sub.workType}</span>
+                                <span className="text-slate-400">·</span>
+                                <span className="text-slate-600 dark:text-slate-300">{sub.categoryName}</span>
+                                <span className="text-slate-400">·</span>
+                                <span className="font-semibold">{sub.specificSkill}</span>
+                                <span className="text-slate-400">·</span>
+                                <span className={`font-extrabold ${
+                                  sub.moderationStatus === 'Approved'
+                                    ? 'text-emerald-600'
+                                    : sub.moderationStatus === 'Pending'
+                                    ? 'text-amber-600'
+                                    : sub.moderationStatus === 'Rejected'
+                                    ? 'text-rose-600'
+                                    : 'text-slate-500'
+                                }`}>
+                                  {sub.moderationStatus}
+                                </span>
+                                {sub.featured && (
+                                  <span className="text-amber-500 font-extrabold inline-flex items-center gap-1">
+                                    · <Star className="w-3 h-3 fill-amber-500" /> Featured
+                                  </span>
+                                )}
+                              </div>
+                              <h4 className="font-extrabold text-base text-slate-900 dark:text-white">{sub.title}</h4>
+                              <p className="text-xs text-slate-500">
+                                শিক্ষার্থী: <span className="font-bold text-slate-700 dark:text-slate-300">{sub.ownerName}</span> · {sub.workStatus} · ভিউ: {sub.views || 0}
+                              </p>
+                              <p className="text-xs text-slate-600 dark:text-slate-300 line-clamp-2">{sub.description}</p>
+                              {sub.moderationNote && (
+                                <p className="text-[11px] text-rose-500 font-semibold">নোট: {sub.moderationNote}</p>
+                              )}
+                            </div>
+                          </div>
+
+                          <div className="flex flex-wrap items-start gap-2 shrink-0">
+                            {sub.moderationStatus !== 'Approved' && (
+                              <button
+                                type="button"
+                                onClick={() => updateAdminSkill(sub.id, { moderationStatus: 'Approved', moderationNote: '' }, 'কাজটি অনুমোদিত ও প্রকাশিত হয়েছে!')}
+                                className="px-3 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold inline-flex items-center gap-1 min-h-[36px]"
+                              >
+                                <Check className="w-3.5 h-3.5" /> অনুমোদন
+                              </button>
+                            )}
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setRejectNoteId(rejectNoteId === sub.id ? null : sub.id);
+                                setRejectNoteText(sub.moderationNote || '');
+                              }}
+                              className="px-3 py-1.5 rounded-xl border border-rose-500/40 text-rose-500 text-xs font-bold inline-flex items-center gap-1 min-h-[36px]"
+                            >
+                              <X className="w-3.5 h-3.5" /> বাতিল / নোট
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => updateAdminSkill(sub.id, { featured: !sub.featured }, sub.featured ? 'Featured তালিকা থেকে সরানো হয়েছে।' : 'Featured কাজ হিসেবে নির্বাচিত হয়েছে!')}
+                              className={`px-3 py-1.5 rounded-xl border text-xs font-bold inline-flex items-center gap-1 min-h-[36px] ${
+                                sub.featured
+                                  ? 'bg-amber-500 text-slate-950 border-amber-500'
+                                  : 'border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300'
+                              }`}
+                            >
+                              <Star className="w-3.5 h-3.5" /> {sub.featured ? 'Featured' : 'Feature'}
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setEditingSkill({
+                                  id: sub.id,
+                                  title: sub.title,
+                                  categoryGroupId: sub.categoryGroupId,
+                                  specificSkill: sub.specificSkill,
+                                  description: sub.description,
+                                })
+                              }
+                              className="px-3 py-1.5 rounded-xl border border-slate-200 dark:border-slate-700 text-xs font-bold inline-flex items-center gap-1 min-h-[36px]"
+                            >
+                              <Edit3 className="w-3.5 h-3.5 text-sky-500" /> সম্পাদনা
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => updateAdminSkill(sub.id, { moderationStatus: 'Archived' }, 'কাজটি আর্কাইভ করা হয়েছে।')}
+                              className="px-3 py-1.5 rounded-xl border border-slate-200 dark:border-slate-700 text-xs font-bold inline-flex items-center gap-1 min-h-[36px]"
+                            >
+                              <Archive className="w-3.5 h-3.5 text-amber-500" /> আর্কাইভ
+                            </button>
+                            {confirmDeleteSkillId === sub.id ? (
+                              <div className="flex items-center gap-1">
+                                <button
+                                  type="button"
+                                  onClick={() => deleteAdminSkill(sub.id)}
+                                  className="px-2.5 py-1.5 rounded-lg bg-rose-600 text-white text-xs font-bold"
+                                >
+                                  নিশ্চিত মুছুন
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => setConfirmDeleteSkillId(null)}
+                                  className="px-2.5 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 text-xs"
+                                >
+                                  না
+                                </button>
+                              </div>
+                            ) : (
+                              <button
+                                type="button"
+                                onClick={() => setConfirmDeleteSkillId(sub.id)}
+                                className="p-2 text-rose-500 hover:bg-rose-500/10 rounded-lg"
+                                aria-label="মুছুন"
+                              >
+                                <Trash2 className="w-4 h-4" />
+                              </button>
+                            )}
+                          </div>
+                        </div>
+
+                        {/* Inline Rejection Note Form */}
+                        {rejectNoteId === sub.id && (
+                          <div className="p-3 rounded-xl bg-rose-500/5 border border-rose-500/30 flex flex-col sm:flex-row gap-2">
+                            <input
+                              type="text"
+                              value={rejectNoteText}
+                              onChange={(e) => setRejectNoteText(e.target.value)}
+                              placeholder="বাতিল বা সংশোধনের কারণ লিখুন (শিক্ষার্থী দেখতে পাবে)..."
+                              className="flex-1 px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-950 text-xs"
+                            />
+                            <button
+                              type="button"
+                              onClick={() => {
+                                updateAdminSkill(
+                                  sub.id,
+                                  { moderationStatus: 'Rejected', moderationNote: rejectNoteText || 'অ্যাডমিন কর্তৃক স্থগিত/সংশোধনের নির্দেশ' },
+                                  'কাজটি বাতিল/সংশোধন অবস্থায় পাঠানো হয়েছে।'
+                                );
+                                setRejectNoteId(null);
+                              }}
+                              className="px-4 py-2 rounded-xl bg-rose-600 text-white text-xs font-bold"
+                            >
+                              নিশ্চিত করুন
+                            </button>
+                          </div>
+                        )}
+
+                        {/* Inline Admin Edit Form */}
+                        {editingSkill && editingSkill.id === sub.id && (
+                          <form
+                            onSubmit={(e) => {
+                              e.preventDefault();
+                              updateAdminSkill(
+                                editingSkill.id,
+                                {
+                                  title: editingSkill.title,
+                                  categoryGroupId: editingSkill.categoryGroupId,
+                                  specificSkill: editingSkill.specificSkill,
+                                  description: editingSkill.description,
+                                },
+                                'কাজের তথ্য আপডেট করা হয়েছে!'
+                              );
+                              setEditingSkill(null);
+                            }}
+                            className="p-4 rounded-2xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 space-y-3"
+                          >
+                            <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                              <input
+                                type="text"
+                                required
+                                value={editingSkill.title}
+                                onChange={(e) => setEditingSkill({ ...editingSkill, title: e.target.value })}
+                                placeholder="শিরোনাম"
+                                className="px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 text-xs"
+                              />
+                              <select
+                                value={editingSkill.categoryGroupId}
+                                onChange={(e) => setEditingSkill({ ...editingSkill, categoryGroupId: e.target.value })}
+                                className="px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 text-xs"
+                              >
+                                {skillCats.map((g) => (
+                                  <option key={g.id} value={g.id}>{g.code}. {g.nameBn}</option>
+                                ))}
+                              </select>
+                              <input
+                                type="text"
+                                required
+                                value={editingSkill.specificSkill}
+                                onChange={(e) => setEditingSkill({ ...editingSkill, specificSkill: e.target.value })}
+                                placeholder="নির্দিষ্ট দক্ষতা"
+                                className="px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 text-xs"
+                              />
+                            </div>
+                            <textarea
+                              rows={2}
+                              value={editingSkill.description}
+                              onChange={(e) => setEditingSkill({ ...editingSkill, description: e.target.value })}
+                              className="w-full px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 text-xs"
+                            />
+                            <div className="flex gap-2">
+                              <button type="submit" className="px-4 py-2 rounded-xl bg-sky-600 text-white text-xs font-bold">সংরক্ষণ করুন</button>
+                              <button type="button" onClick={() => setEditingSkill(null)} className="px-4 py-2 rounded-xl border border-slate-300 dark:border-slate-700 text-xs font-semibold">বাতিল</button>
+                            </div>
+                          </form>
+                        )}
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            )}
+
+            {/* SUB-TAB 2: CATEGORIES & CUSTOM SKILL REQUESTS */}
+            {skillSubTab === 'categories' && (
+              <div className="space-y-6">
+                {/* Custom Skill Requests */}
+                <div className="rounded-3xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-6 space-y-4">
+                  <h3 className="font-bold text-base">শিক্ষার্থীদের নতুন দক্ষতা/ক্যাটাগরি আবেদনসমূহ</h3>
+                  {customRequests.length === 0 ? (
+                    <p className="text-xs text-slate-500">কোনো নতুন দক্ষতার আবেদন নেই।</p>
+                  ) : (
+                    <div className="space-y-3">
+                      {customRequests.map((req) => (
+                        <div key={req.id} className="p-4 rounded-2xl border border-slate-200 dark:border-slate-800 flex flex-wrap justify-between items-center gap-3 text-xs">
+                          <div>
+                            <p className="font-bold text-sm">{req.skillName}</p>
+                            <p className="text-slate-500">আবেদনকারী: {req.userName} · স্ট্যাটাস: {req.status}</p>
+                            {req.reason && <p className="text-slate-600 dark:text-slate-400 mt-1">{req.reason}</p>}
+                          </div>
+                          {req.status === 'Pending' && (
+                            <div className="flex gap-2">
+                              <button
+                                type="button"
+                                onClick={() => reviewCustomSkillRequest(req.id, 'Approved')}
+                                className="px-3 py-1.5 rounded-xl bg-emerald-600 text-white font-bold"
+                              >
+                                অনুমোদন ও ক্যাটাগরিতে যুক্ত
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => reviewCustomSkillRequest(req.id, 'Rejected')}
+                                className="px-3 py-1.5 rounded-xl border border-rose-500/40 text-rose-500 font-bold"
+                              >
+                                বাতিল
+                              </button>
+                            </div>
+                          )}
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+
+                {/* Add New Category Group */}
+                <form onSubmit={createSkillCategory} className="rounded-3xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-6 grid grid-cols-1 sm:grid-cols-3 gap-4">
+                  <h3 className="sm:col-span-3 font-bold text-base">নতুন দক্ষতা ক্যাটাগরি গ্রুপ যুক্ত করুন</h3>
+                  <input
+                    type="text"
+                    required
+                    value={newCategoryForm.nameBn}
+                    onChange={(e) => setNewCategoryForm({ ...newCategoryForm, nameBn: e.target.value })}
+                    placeholder="বাংলা নাম (যেমন: হস্তশিল্প ও বুটিক)"
+                    className="px-3.5 py-2.5 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 text-sm"
+                  />
+                  <input
+                    type="text"
+                    value={newCategoryForm.nameEn}
+                    onChange={(e) => setNewCategoryForm({ ...newCategoryForm, nameEn: e.target.value })}
+                    placeholder="English Name (optional)"
+                    className="px-3.5 py-2.5 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 text-sm"
+                  />
+                  <input
+                    type="text"
+                    value={newCategoryForm.skills}
+                    onChange={(e) => setNewCategoryForm({ ...newCategoryForm, skills: e.target.value })}
+                    placeholder="দক্ষতাসমূহ (কমা দিয়ে লিখুন)"
+                    className="px-3.5 py-2.5 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 text-sm"
+                  />
+                  <button type="submit" className="px-5 py-2.5 rounded-xl bg-sky-600 text-white text-xs font-bold justify-self-start">
+                    ক্যাটাগরি যোগ করুন
+                  </button>
+                </form>
+
+                {/* Manage Existing Categories A-P */}
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                  {skillCats.map((group) => (
+                    <div key={group.id} className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-5 space-y-3">
+                      <div>
+                        <h4 className="font-extrabold text-sm">{group.code}. {group.nameBn}</h4>
+                        <p className="text-[11px] text-slate-500">{group.nameEn} · {group.skills.length}টি দক্ষতা</p>
+                      </div>
+                      <p className="text-xs text-slate-600 dark:text-slate-300 leading-relaxed">
+                        {group.skills.join(' · ')}
+                      </p>
+                      <div className="flex gap-2">
+                        <input
+                          type="text"
+                          value={addSkillDrafts[group.id] || ''}
+                          onChange={(e) => setAddSkillDrafts((prev) => ({ ...prev, [group.id]: e.target.value }))}
+                          placeholder="নতুন দক্ষতা যোগ করুন..."
+                          className="flex-1 px-3 py-1.5 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 text-xs"
+                        />
+                        <button
+                          type="button"
+                          onClick={() => addSkillToGroup(group.id)}
+                          className="px-3 py-1.5 rounded-xl bg-sky-600 text-white text-xs font-bold"
+                        >
+                          যোগ
+                        </button>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
+
+            {/* SUB-TAB 3: REPORTS */}
+            {skillSubTab === 'reports' && (
+              <div className="rounded-3xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-6 space-y-4">
+                <h3 className="font-bold text-base flex items-center gap-2">
+                  <Flag className="w-4 h-4 text-rose-500" /> কপিরাইট ও নিরাপত্তা রিপোর্ট পর্যালোচনা
+                </h3>
+                {reports.length === 0 ? (
+                  <p className="text-xs text-slate-500">এখনো কোনো রিপোর্ট জমা পড়েনি।</p>
+                ) : (
+                  <div className="space-y-3">
+                    {reports.map((rep) => (
+                      <div key={rep.id} className="p-4 rounded-2xl border border-slate-200 dark:border-slate-800 flex flex-col sm:flex-row justify-between gap-4 text-xs">
+                        <div className="space-y-1">
+                          <p className="font-extrabold text-sm">{rep.submissionTitle}</p>
+                          <p className="text-rose-500 font-bold">কারণ: {rep.reason} · স্ট্যাটাস: {rep.status}</p>
+                          <p className="text-slate-500">রিপোর্টকারী: {rep.reporterName} · {new Date(rep.createdAt).toLocaleDateString()}</p>
+                          {rep.details && <p className="text-slate-600 dark:text-slate-300">{rep.details}</p>}
+                        </div>
+                        {rep.status === 'Open' && (
+                          <div className="flex flex-wrap items-start gap-2 shrink-0">
+                            <button
+                              type="button"
+                              onClick={() => reviewSkillReport(rep.id, 'Reviewed', true)}
+                              className="px-3 py-1.5 rounded-xl bg-rose-600 text-white font-bold"
+                            >
+                              পোস্ট স্থগিত করুন
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => reviewSkillReport(rep.id, 'Dismissed', false)}
+                              className="px-3 py-1.5 rounded-xl border border-slate-200 dark:border-slate-700 font-bold"
+                            >
+                              বাতিল (Dismiss)
+                            </button>
+                          </div>
+                        )}
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            )}
+
+            {/* SUB-TAB 4: STUDENT STATS */}
+            {skillSubTab === 'stats' && (
+              <div className="rounded-3xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 overflow-hidden">
+                <div className="p-6 border-b border-slate-100 dark:border-slate-800">
+                  <h3 className="font-bold text-base">শিক্ষার্থীভিত্তিক দক্ষতা ও কাজের পরিসংখ্যান</h3>
+                </div>
+                {studentStatsList.length === 0 ? (
+                  <div className="p-8 text-center text-xs text-slate-500">এখনো কোনো শিক্ষার্থী কাজ জমা দেননি।</div>
+                ) : (
+                  <div className="overflow-x-auto">
+                    <table className="w-full text-left text-xs">
+                      <thead className="bg-slate-50 dark:bg-slate-950 text-slate-500">
+                        <tr>
+                          <th className="p-4">শিক্ষার্থীর নাম</th>
+                          <th className="p-4">মোট কাজ</th>
+                          <th className="p-4">অনুমোদিত</th>
+                          <th className="p-4">অপেক্ষমাণ</th>
+                          <th className="p-4">মোট ভিউ</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+                        {studentStatsList.map(([uid, st]) => (
+                          <tr key={uid}>
+                            <td className="p-4 font-bold">{st.name}</td>
+                            <td className="p-4 tabular-nums">{st.total}</td>
+                            <td className="p-4 tabular-nums text-emerald-600 font-bold">{st.approved}</td>
+                            <td className="p-4 tabular-nums text-amber-600 font-bold">{st.pending}</td>
+                            <td className="p-4 tabular-nums">{st.views}</td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
+        );
+      })()}
+
       {/* COURSES */}
       {section === 'courses' && (
         <div className="space-y-6">
@@ -410,7 +1884,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
             <label className="cursor-pointer px-3.5 py-2.5 rounded-xl border border-dashed border-slate-300 dark:border-slate-700 text-xs font-semibold flex items-center gap-2">
               <Upload className="w-4 h-4 text-sky-500" />
               <span>{newCourse.thumbnail ? 'থাম্বনেইল যুক্ত হয়েছে' : 'কোর্স ছবি আপলোড'}</span>
-              <input type="file" accept="image/*" onChange={async (e) => { const f = e.target.files?.[0]; if (f) setNewCourse({ ...newCourse, thumbnail: await readFileAsDataUrl(f) }); }} className="hidden" />
+              <input type="file" accept="image/*" onChange={async (e) => { const f = e.target.files?.[0]; if (f) setNewCourse({ ...newCourse, thumbnail: await compressImageFileToDataUrl(f) }); }} className="hidden" />
             </label>
             <textarea rows={2} placeholder="কোর্সের বিবরণ" value={newCourse.description} onChange={(e) => setNewCourse({ ...newCourse, description: e.target.value })} className="sm:col-span-2 lg:col-span-3 px-3.5 py-2.5 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 text-sm" />
             <button type="submit" className="px-5 py-2.5 rounded-xl bg-sky-600 text-white text-xs font-bold justify-self-start">কোর্স প্রকাশ করুন</button>
@@ -423,12 +1897,183 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                   <h4 className="font-bold text-sm">{c.title}</h4>
                   <p className="text-xs text-slate-500">{c.category} · ৳{c.price} · {c.status}</p>
                 </div>
-                <div className="flex gap-2">
+                <div className="flex items-center gap-2">
                   {c.status !== 'Published' && (
                     <button onClick={() => approveCourse(c.id, 'Published')} className="px-3 py-1.5 rounded-lg bg-emerald-600 text-white text-xs font-bold">অনুমোদন</button>
                   )}
-                  <button onClick={() => approveCourse(c.id, 'Rejected')} className="px-3 py-1.5 rounded-lg border border-rose-500/40 text-rose-500 text-xs font-bold">বাতিল</button>
+                  <button onClick={() => approveCourse(c.id, 'Rejected')} className="px-3 py-1.5 rounded-lg border border-amber-500/40 text-amber-600 text-xs font-bold">স্থগিত</button>
+                  <button onClick={() => deleteCourse(c.id)} className="p-2 text-rose-500 hover:bg-rose-500/10 rounded-lg" aria-label="কোর্স মুছুন">
+                    <Trash2 className="w-4 h-4" />
+                  </button>
                 </div>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
+
+      {/* IMPORTANT VIDEO CLASSES (YOUTUBE AUTO-EMBED) */}
+      {section === 'video-classes' && (
+        <div className="space-y-6">
+          <form onSubmit={addVideoClass} className="rounded-3xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-6 space-y-4">
+            <h3 className="font-bold text-base flex items-center gap-2">
+              <PlayCircle className="w-5 h-5 text-rose-500" /> গুরুত্বপূর্ণ ভিডিও ক্লাস যুক্ত করুন (শুধু ইউটিউব লিংক পেস্ট করুন)
+            </h3>
+            <p className="text-xs text-slate-500">
+              ইউটিউব ভিডিও লিংক পেস্ট করলেই ভিডিওর টাইটেল এবং থাম্বনেল স্বয়ংক্রিয়ভাবে চলে আসবে — আলাদাভাবে থাম্বনেল আপলোড করতে হবে না।
+            </p>
+            <div className="flex flex-col sm:flex-row gap-2">
+              <input
+                type="url"
+                required
+                value={newVideoClass.youtubeUrl}
+                onChange={(e) => setNewVideoClass({ ...newVideoClass, youtubeUrl: e.target.value })}
+                onBlur={() => { if (newVideoClass.youtubeUrl) handleParseYoutube(newVideoClass.youtubeUrl); }}
+                placeholder="https://www.youtube.com/watch?v=... বা https://youtu.be/..."
+                className="flex-1 px-3.5 py-2.5 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 text-sm"
+              />
+              <button
+                type="button"
+                onClick={() => handleParseYoutube()}
+                disabled={parsingYoutube}
+                className="px-4 py-2.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-white text-xs font-bold whitespace-nowrap"
+              >
+                {parsingYoutube ? 'তথ্য আনা হচ্ছে...' : 'টাইটেল ও থাম্বনেল দেখুন'}
+              </button>
+            </div>
+
+            {newVideoClass.thumbnail && (
+              <div className="flex flex-col sm:flex-row gap-4 p-4 rounded-2xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 items-center">
+                <img src={newVideoClass.thumbnail} alt="YouTube preview" className="w-44 aspect-video rounded-xl object-cover shrink-0" />
+                <div className="flex-1 space-y-2 w-full">
+                  <input
+                    type="text"
+                    value={newVideoClass.title}
+                    onChange={(e) => setNewVideoClass({ ...newVideoClass, title: e.target.value })}
+                    placeholder="ভিডিওর শিরোনাম"
+                    className="w-full px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 text-sm font-bold"
+                  />
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                    <input
+                      type="text"
+                      value={newVideoClass.subject}
+                      onChange={(e) => setNewVideoClass({ ...newVideoClass, subject: e.target.value })}
+                      placeholder="বিষয় (যেমন: English Grammar)"
+                      className="px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 text-xs"
+                    />
+                    <input
+                      type="text"
+                      value={newVideoClass.instructor}
+                      onChange={(e) => setNewVideoClass({ ...newVideoClass, instructor: e.target.value })}
+                      placeholder="শিক্ষকের নাম"
+                      className="px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 text-xs"
+                    />
+                  </div>
+                </div>
+              </div>
+            )}
+
+            <button type="submit" className="px-6 py-2.5 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-xs font-bold">
+              ভিডিও ক্লাস লাইভ প্রকাশ করুন
+            </button>
+          </form>
+
+          <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
+            {((data.videoClasses || []) as VideoClass[]).map((vc) => (
+              <div key={vc.id} className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 overflow-hidden flex flex-col justify-between">
+                <div>
+                  <img src={vc.thumbnail} alt={vc.title} className="w-full aspect-video object-cover" />
+                  <div className="p-4 space-y-1">
+                    <p className="text-[11px] text-rose-500 font-bold">{vc.subject}</p>
+                    <h4 className="font-bold text-sm line-clamp-2">{vc.title}</h4>
+                  </div>
+                </div>
+                <div className="px-4 pb-3 flex justify-end">
+                  <button
+                    onClick={async () => {
+                      try {
+                        const res = await fetch(`/api/admin/video-classes/${vc.id}`, {
+                          method: 'DELETE',
+                          headers: { Authorization: `Bearer ${authToken}` },
+                        });
+                        if (res.ok) {
+                          await deleteCloudItem('video_classes', vc.id);
+                          onNotify('ভিডিও ক্লাস মুছে ফেলা হয়েছে।');
+                          await loadOverview(true);
+                          onRefreshPublic();
+                        } else {
+                          onNotify('ভিডিও ক্লাস মুছা যায়নি।');
+                        }
+                      } catch {
+                        onNotify('সার্ভার ত্রুটি হয়েছে।');
+                      }
+                    }}
+                    className="text-xs text-rose-500 font-bold inline-flex items-center gap-1"
+                  >
+                    <Trash2 className="w-3.5 h-3.5" /> মুছুন
+                  </button>
+                </div>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
+
+      {/* CLOTH STORE MANAGEMENT */}
+      {section === 'cloth-store' && (
+        <div className="space-y-6">
+          <form onSubmit={addClothProduct} className="rounded-3xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-6 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
+            <h3 className="sm:col-span-2 lg:col-span-3 font-bold text-base flex items-center gap-2">
+              <ShoppingBag className="w-5 h-5 text-amber-500" /> ক্লোথ স্টোরে নতুন পোশাক / প্রোডাক্ট যুক্ত করুন
+            </h3>
+            <input type="text" required placeholder="পোশাকের নাম (যেমন: প্রিমিয়াম কটন টি-শার্ট)" value={newCloth.name} onChange={(e) => setNewCloth({ ...newCloth, name: e.target.value })} className="px-3.5 py-2.5 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 text-sm" />
+            <select value={newCloth.category} onChange={(e) => setNewCloth({ ...newCloth, category: e.target.value })} className="px-3.5 py-2.5 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 text-sm font-semibold">
+              <option value="T-Shirt">T-Shirt</option>
+              <option value="Polo">Polo Shirt</option>
+              <option value="Hoodie">Hoodie</option>
+              <option value="Panjabi">Panjabi</option>
+              <option value="Jacket">Jacket</option>
+              <option value="Cap">Cap</option>
+              <option value="Accessories">Accessories</option>
+            </select>
+            <input type="text" placeholder="কালার (যেমন: Black, Navy)" value={newCloth.color} onChange={(e) => setNewCloth({ ...newCloth, color: e.target.value })} className="px-3.5 py-2.5 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 text-sm" />
+            <input type="number" required placeholder="মূল্য (৳)" value={newCloth.price} onChange={(e) => setNewCloth({ ...newCloth, price: Number(e.target.value) })} className="px-3.5 py-2.5 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 text-sm" />
+            <input type="text" placeholder="সাইজসমূহ (কমা দিয়ে: M, L, XL)" value={newCloth.sizes} onChange={(e) => setNewCloth({ ...newCloth, sizes: e.target.value })} className="px-3.5 py-2.5 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 text-sm" />
+            <label className="cursor-pointer px-3.5 py-2.5 rounded-xl border border-dashed border-slate-300 dark:border-slate-700 text-xs font-semibold flex items-center gap-2">
+              <Upload className="w-4 h-4 text-amber-500" />
+              <span>{newCloth.image ? 'ছবি যুক্ত হয়েছে' : 'পোশাকের ছবি আপলোড করুন'}</span>
+              <input type="file" accept="image/*" onChange={async (e) => { const f = e.target.files?.[0]; if (f) setNewCloth({ ...newCloth, image: await compressImageFileToDataUrl(f) }); }} className="hidden" />
+            </label>
+            <textarea rows={2} placeholder="পোশাকের কাপড় ও বিস্তারিত বিবরণ" value={newCloth.description} onChange={(e) => setNewCloth({ ...newCloth, description: e.target.value })} className="sm:col-span-2 lg:col-span-3 px-3.5 py-2.5 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 text-sm" />
+            <button type="submit" className="px-5 py-2.5 rounded-xl bg-amber-500 text-slate-950 text-xs font-extrabold justify-self-start">স্টোরে প্রকাশ করুন</button>
+          </form>
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
+            {((data.clothProducts || []) as ClothProduct[]).map((prod) => (
+              <div key={prod.id} className="p-4 rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 flex items-center justify-between gap-3">
+                <div className="flex items-center gap-3 min-w-0">
+                  {prod.image && isSafeUrl(prod.image) && (
+                    <img src={prod.image} alt={prod.name} className="w-14 h-14 rounded-xl object-cover shrink-0" />
+                  )}
+                  <div className="min-w-0">
+                    <h4 className="font-bold text-sm truncate">{prod.name}</h4>
+                    <p className="text-xs text-slate-500">{prod.category} · ৳{prod.price}</p>
+                  </div>
+                </div>
+                <button
+                  onClick={async () => {
+                    const res = await fetch(`/api/admin/cloth-products/${prod.id}`, { method: 'DELETE', headers: { Authorization: `Bearer ${authToken}` } });
+                    if (res.ok) {
+                      await deleteCloudItem('cloth_products', prod.id);
+                      onNotify('পোশাকটি স্টোর থেকে মুছে ফেলা হয়েছে।');
+                      await loadOverview(true);
+                      onRefreshPublic();
+                    }
+                  }}
+                  className="p-2 text-rose-500 hover:bg-rose-500/10 rounded-lg shrink-0"
+                >
+                  <Trash2 className="w-4 h-4" />
+                </button>
               </div>
             ))}
           </div>
@@ -439,22 +2084,42 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       {section === 'books' && (
         <div className="space-y-6">
           <form onSubmit={addAcademicBook} className="rounded-3xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-6 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
-            <h3 className="sm:col-span-2 lg:col-span-3 font-bold text-base">নতুন একাডেমিক বই / PDF প্রকাশ করুন</h3>
+            <h3 className="sm:col-span-2 lg:col-span-3 font-bold text-base">নতুন একাডেমিক বই / ই-বুক / পিডিএফ / হার্ডকভার প্রকাশ করুন</h3>
             <input type="text" required placeholder="বইয়ের নাম" value={newBook.title} onChange={(e) => setNewBook({ ...newBook, title: e.target.value })} className="px-3.5 py-2.5 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 text-sm" />
             <input type="text" required placeholder="লেখক" value={newBook.author} onChange={(e) => setNewBook({ ...newBook, author: e.target.value })} className="px-3.5 py-2.5 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 text-sm" />
             <input type="text" placeholder="প্রকাশনী" value={newBook.publisher} onChange={(e) => setNewBook({ ...newBook, publisher: e.target.value })} className="px-3.5 py-2.5 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 text-sm" />
+            <select value={newBook.sector} onChange={(e) => setNewBook({ ...newBook, sector: e.target.value as any })} className="px-3.5 py-2.5 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 text-sm font-semibold">
+              <option value="একাডেমিক বই">একাডেমিক বই</option>
+              <option value="একাডেমিক ই-বুক">একাডেমিক ই-বুক</option>
+              <option value="পিডিএফ">পিডিএফ</option>
+              <option value="হার্ডকভার">হার্ডকভার</option>
+            </select>
             <input type="text" placeholder="বিষয় ও ক্লাস (যেমন: Physics HSC)" value={newBook.subject} onChange={(e) => setNewBook({ ...newBook, subject: e.target.value })} className="px-3.5 py-2.5 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 text-sm" />
             <input type="number" placeholder="মূল্য (ফ্রি হলে ০)" value={newBook.price} onChange={(e) => setNewBook({ ...newBook, price: Number(e.target.value) })} className="px-3.5 py-2.5 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 text-sm" />
             <label className="cursor-pointer px-3.5 py-2.5 rounded-xl border border-dashed border-slate-300 dark:border-slate-700 text-xs font-semibold flex items-center gap-2">
               <Upload className="w-4 h-4 text-sky-500" />
               <span>{newBook.pdfData ? 'PDF সংযুক্ত হয়েছে' : 'PDF আপলোড করুন'}</span>
-              <input type="file" accept=".pdf" onChange={async (e) => { const f = e.target.files?.[0]; if (f) setNewBook({ ...newBook, pdfData: await readFileAsDataUrl(f) }); }} className="hidden" />
+              <input
+                type="file"
+                accept=".pdf"
+                onChange={async (e) => {
+                  const f = e.target.files?.[0];
+                  if (!f) return;
+                  const v = validatePdfFileSize(f);
+                  if (!v.ok) {
+                    onNotify(v.error || 'PDF সাইজ অনেক বড়।');
+                    return;
+                  }
+                  setNewBook({ ...newBook, pdfData: await readFileAsDataUrl(f) });
+                }}
+                className="hidden"
+              />
             </label>
-            <div className="sm:col-span-2 lg:col-span-3 flex flex-wrap gap-2 items-center">
+            <div className="sm:col-span-2 lg:col-span-2 flex flex-wrap gap-2 items-center">
               <label className="cursor-pointer px-4 py-2 rounded-xl border border-slate-300 dark:border-slate-700 text-xs font-bold inline-flex items-center gap-2">
                 <Upload className="w-4 h-4 text-sky-500" />
                 <span>{newBook.cover ? 'কভার ছবি যুক্ত হয়েছে' : 'মোবাইল থেকে কভার আপলোড'}</span>
-                <input type="file" accept="image/*" onChange={async (e) => { const f = e.target.files?.[0]; if (f) setNewBook({ ...newBook, cover: await readFileAsDataUrl(f) }); }} className="hidden" />
+                <input type="file" accept="image/*" onChange={async (e) => { const f = e.target.files?.[0]; if (f) setNewBook({ ...newBook, cover: await compressImageFileToDataUrl(f) }); }} className="hidden" />
               </label>
               <button
                 type="button"
@@ -485,16 +2150,19 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
 
           <div className="space-y-3">
             {(data.academicBooks as AcademicBook[]).map((b) => (
-              <div key={b.id} className="p-4 rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 flex justify-between items-center">
+              <div key={b.id} className="p-4 rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 flex flex-wrap justify-between items-center gap-3">
                 <div>
                   <h4 className="font-bold text-sm">{b.title}</h4>
-                  <p className="text-xs text-slate-500">{b.author} · {b.isFree ? 'ফ্রি' : `৳${b.price}`} · {b.status}</p>
+                  <p className="text-xs text-slate-500">{b.sector || 'একাডেমিক বই'} · {b.author} · {b.isFree ? 'ফ্রি' : `৳${b.price}`} · {b.status}</p>
                 </div>
-                <div className="flex gap-2">
+                <div className="flex items-center gap-2">
                   {b.status !== 'Published' && (
                     <button onClick={() => approveBook(b.id, 'Published')} className="px-3 py-1.5 rounded-lg bg-emerald-600 text-white text-xs font-bold">অনুমোদন</button>
                   )}
-                  <button onClick={() => approveBook(b.id, 'Rejected')} className="px-3 py-1.5 rounded-lg border border-rose-500/40 text-rose-500 text-xs font-bold">বাতিল</button>
+                  <button onClick={() => approveBook(b.id, 'Rejected')} className="px-3 py-1.5 rounded-lg border border-amber-500/40 text-amber-600 text-xs font-bold">স্থগিত</button>
+                  <button onClick={() => deleteAcademicBook(b.id)} className="p-2 text-rose-500 hover:bg-rose-500/10 rounded-lg" aria-label="বই মুছুন">
+                    <Trash2 className="w-4 h-4" />
+                  </button>
                 </div>
               </div>
             ))}
@@ -504,19 +2172,49 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
 
       {/* FREE RESOURCES */}
       {section === 'resources' && (
-        <form onSubmit={addResource} className="rounded-3xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-6 grid grid-cols-1 sm:grid-cols-2 gap-4">
-          <h3 className="sm:col-span-2 font-bold text-base">ফ্রি শিক্ষামূলক রিসোর্স / নোট / সাজেশন যুক্ত করুন</h3>
-          <input type="text" required placeholder="রিসোর্সের নাম" value={newResource.title} onChange={(e) => setNewResource({ ...newResource, title: e.target.value })} className="px-3.5 py-2.5 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 text-sm" />
-          <input type="text" placeholder="ক্যাটাগরি (নোট, সাজেশন, মডেল প্রশ্ন)" value={newResource.category} onChange={(e) => setNewResource({ ...newResource, category: e.target.value })} className="px-3.5 py-2.5 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 text-sm" />
-          <input type="text" placeholder="ক্লাস (SSC/HSC)" value={newResource.class} onChange={(e) => setNewResource({ ...newResource, class: e.target.value })} className="px-3.5 py-2.5 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 text-sm" />
-          <label className="cursor-pointer px-3.5 py-2.5 rounded-xl border border-dashed border-slate-300 dark:border-slate-700 text-xs font-semibold flex items-center gap-2">
-            <Upload className="w-4 h-4 text-sky-500" />
-            <span>{newResource.fileData ? 'ফাইল সংযুক্ত' : 'PDF ফাইল আপলোড'}</span>
-            <input type="file" accept=".pdf,.txt" onChange={async (e) => { const f = e.target.files?.[0]; if (f) setNewResource({ ...newResource, fileData: await readFileAsDataUrl(f) }); }} className="hidden" />
-          </label>
-          <textarea rows={2} placeholder="বিবরণ বা নোট টেক্সট" value={newResource.content} onChange={(e) => setNewResource({ ...newResource, content: e.target.value })} className="sm:col-span-2 px-3.5 py-2.5 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 text-sm" />
-          <button type="submit" className="px-5 py-2.5 rounded-xl bg-sky-600 text-white text-xs font-bold justify-self-start">প্রকাশ করুন</button>
-        </form>
+        <div className="space-y-6">
+          <form onSubmit={addResource} className="rounded-3xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-6 grid grid-cols-1 sm:grid-cols-2 gap-4">
+            <h3 className="sm:col-span-2 font-bold text-base">ফ্রি শিক্ষামূলক রিসোর্স / নোট / সাজেশন যুক্ত করুন</h3>
+            <input type="text" required placeholder="রিসোর্সের নাম" value={newResource.title} onChange={(e) => setNewResource({ ...newResource, title: e.target.value })} className="px-3.5 py-2.5 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 text-sm" />
+            <input type="text" placeholder="ক্যাটাগরি (নোট, সাজেশন, মডেল প্রশ্ন)" value={newResource.category} onChange={(e) => setNewResource({ ...newResource, category: e.target.value })} className="px-3.5 py-2.5 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 text-sm" />
+            <input type="text" placeholder="ক্লাস (SSC/HSC)" value={newResource.class} onChange={(e) => setNewResource({ ...newResource, class: e.target.value })} className="px-3.5 py-2.5 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 text-sm" />
+            <label className="cursor-pointer px-3.5 py-2.5 rounded-xl border border-dashed border-slate-300 dark:border-slate-700 text-xs font-semibold flex items-center gap-2">
+              <Upload className="w-4 h-4 text-sky-500" />
+              <span>{newResource.fileData ? 'ফাইল সংযুক্ত' : 'PDF ফাইল আপলোড'}</span>
+              <input
+                type="file"
+                accept=".pdf,.txt"
+                onChange={async (e) => {
+                  const f = e.target.files?.[0];
+                  if (!f) return;
+                  const v = validatePdfFileSize(f);
+                  if (!v.ok) {
+                    onNotify(v.error || 'ফাইলের সাইজ অনেক বড়।');
+                    return;
+                  }
+                  setNewResource({ ...newResource, fileData: await readFileAsDataUrl(f) });
+                }}
+                className="hidden"
+              />
+            </label>
+            <textarea rows={2} placeholder="বিবরণ বা নোট টেক্সট" value={newResource.content} onChange={(e) => setNewResource({ ...newResource, content: e.target.value })} className="sm:col-span-2 px-3.5 py-2.5 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 text-sm" />
+            <button type="submit" className="px-5 py-2.5 rounded-xl bg-sky-600 text-white text-xs font-bold justify-self-start">প্রকাশ করুন</button>
+          </form>
+
+          <div className="space-y-3">
+            {(data.resources as Resource[]).map((r) => (
+              <div key={r.id} className="p-4 rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 flex justify-between items-center gap-4">
+                <div>
+                  <h4 className="font-bold text-sm">{r.title}</h4>
+                  <p className="text-xs text-slate-500">{r.category} · {r.class} · {r.date}</p>
+                </div>
+                <button onClick={() => deleteResource(r.id)} className="p-2 text-rose-500 hover:bg-rose-500/10 rounded-lg" aria-label="রিসোর্স মুছুন">
+                  <Trash2 className="w-4 h-4" />
+                </button>
+              </div>
+            ))}
+          </div>
+        </div>
       )}
 
       {/* OFFLINE BRANCHES & BATCHES */}
@@ -554,9 +2252,22 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                     </div>
                     <button
                       onClick={async () => {
-                        await fetch(`/api/admin/offline-branches/${b.id}`, { method: 'DELETE', headers: { Authorization: `Bearer ${authToken}` } });
-                        loadOverview();
-                        onRefreshPublic();
+                        try {
+                          const res = await fetch(`/api/admin/offline-branches/${b.id}`, {
+                            method: 'DELETE',
+                            headers: { Authorization: `Bearer ${authToken}` },
+                          });
+                          if (res.ok) {
+                            await deleteCloudItem('offline_branches', b.id);
+                            onNotify('অফলাইন ব্রাঞ্চ মুছে ফেলা হয়েছে।');
+                            await loadOverview(true);
+                            onRefreshPublic();
+                          } else {
+                            onNotify('ব্রাঞ্চ মুছা যায়নি।');
+                          }
+                        } catch {
+                          onNotify('সার্ভার ত্রুটি হয়েছে।');
+                        }
                       }}
                       className="p-2 text-rose-500 hover:bg-rose-500/10 rounded-lg"
                     >
@@ -575,9 +2286,22 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                     </div>
                     <button
                       onClick={async () => {
-                        await fetch(`/api/admin/offline-batches/${batch.id}`, { method: 'DELETE', headers: { Authorization: `Bearer ${authToken}` } });
-                        loadOverview();
-                        onRefreshPublic();
+                        try {
+                          const res = await fetch(`/api/admin/offline-batches/${batch.id}`, {
+                            method: 'DELETE',
+                            headers: { Authorization: `Bearer ${authToken}` },
+                          });
+                          if (res.ok) {
+                            await deleteCloudItem('offline_batches', batch.id);
+                            onNotify('অফলাইন ব্যাচ মুছে ফেলা হয়েছে।');
+                            await loadOverview(true);
+                            onRefreshPublic();
+                          } else {
+                            onNotify('ব্যাচ মুছা যায়নি।');
+                          }
+                        } catch {
+                          onNotify('সার্ভার ত্রুটি হয়েছে।');
+                        }
                       }}
                       className="p-2 text-rose-500 hover:bg-rose-500/10 rounded-lg"
                     >
@@ -593,38 +2317,90 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
 
       {/* EXAMS */}
       {section === 'exams' && (
-        <form onSubmit={addExam} className="rounded-3xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-6 grid grid-cols-1 sm:grid-cols-2 gap-4">
-          <h3 className="sm:col-span-2 font-bold text-base">নতুন MCQ পরীক্ষা তৈরি করুন</h3>
-          <input type="text" required placeholder="পরীক্ষার শিরোনাম" value={newExam.title} onChange={(e) => setNewExam({ ...newExam, title: e.target.value })} className="px-3.5 py-2.5 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 text-sm" />
-          <input type="text" required placeholder="বিষয়" value={newExam.subject} onChange={(e) => setNewExam({ ...newExam, subject: e.target.value })} className="px-3.5 py-2.5 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 text-sm" />
-          <input type="text" required placeholder="প্রশ্ন ১" value={newExam.qText} onChange={(e) => setNewExam({ ...newExam, qText: e.target.value })} className="sm:col-span-2 px-3.5 py-2.5 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 text-sm" />
-          <input type="text" required placeholder="অপশন ১" value={newExam.opt0} onChange={(e) => setNewExam({ ...newExam, opt0: e.target.value })} className="px-3.5 py-2.5 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 text-sm" />
-          <input type="text" required placeholder="অপশন ২" value={newExam.opt1} onChange={(e) => setNewExam({ ...newExam, opt1: e.target.value })} className="px-3.5 py-2.5 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 text-sm" />
-          <input type="text" required placeholder="অপশন ৩" value={newExam.opt2} onChange={(e) => setNewExam({ ...newExam, opt2: e.target.value })} className="px-3.5 py-2.5 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 text-sm" />
-          <input type="text" required placeholder="অপশন ৪" value={newExam.opt3} onChange={(e) => setNewExam({ ...newExam, opt3: e.target.value })} className="px-3.5 py-2.5 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 text-sm" />
-          <select value={newExam.correctIndex} onChange={(e) => setNewExam({ ...newExam, correctIndex: Number(e.target.value) })} className="px-3.5 py-2.5 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 text-sm">
-            <option value={0}>সঠিক উত্তর: অপশন ১</option>
-            <option value={1}>সঠিক উত্তর: অপশন ২</option>
-            <option value={2}>সঠিক উত্তর: অপশন ৩</option>
-            <option value={3}>সঠিক উত্তর: অপশন ৪</option>
-          </select>
-          <button type="submit" className="px-5 py-2.5 rounded-xl bg-sky-600 text-white text-xs font-bold justify-self-start">পরীক্ষা প্রকাশ করুন</button>
-        </form>
+        <div className="space-y-6">
+          <form onSubmit={addExam} className="rounded-3xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-6 grid grid-cols-1 sm:grid-cols-2 gap-4">
+            <h3 className="sm:col-span-2 font-bold text-base">নতুন MCQ পরীক্ষা তৈরি করুন (একের অধিক প্রশ্ন যুক্ত করা যাবে)</h3>
+            <input type="text" required placeholder="পরীক্ষার শিরোনাম" value={newExam.title} onChange={(e) => setNewExam({ ...newExam, title: e.target.value })} className="px-3.5 py-2.5 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 text-sm" />
+            <input type="text" required placeholder="বিষয়" value={newExam.subject} onChange={(e) => setNewExam({ ...newExam, subject: e.target.value })} className="px-3.5 py-2.5 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 text-sm" />
+            <input type="number" placeholder="মোট নম্বর" value={newExam.totalMarks} onChange={(e) => setNewExam({ ...newExam, totalMarks: Number(e.target.value) })} className="px-3.5 py-2.5 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 text-sm" />
+            <input type="number" placeholder="সময় (মিনিট)" value={newExam.durationMinutes} onChange={(e) => setNewExam({ ...newExam, durationMinutes: Number(e.target.value) })} className="px-3.5 py-2.5 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 text-sm" />
+            <input type="text" placeholder={`প্রশ্ন #${draftExamQuestions.length + 1}`} value={newExam.qText} onChange={(e) => setNewExam({ ...newExam, qText: e.target.value })} className="sm:col-span-2 px-3.5 py-2.5 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 text-sm" />
+            <input type="text" placeholder="অপশন ১" value={newExam.opt0} onChange={(e) => setNewExam({ ...newExam, opt0: e.target.value })} className="px-3.5 py-2.5 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 text-sm" />
+            <input type="text" placeholder="অপশন ২" value={newExam.opt1} onChange={(e) => setNewExam({ ...newExam, opt1: e.target.value })} className="px-3.5 py-2.5 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 text-sm" />
+            <input type="text" placeholder="অপশন ৩" value={newExam.opt2} onChange={(e) => setNewExam({ ...newExam, opt2: e.target.value })} className="px-3.5 py-2.5 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 text-sm" />
+            <input type="text" placeholder="অপশন ৪" value={newExam.opt3} onChange={(e) => setNewExam({ ...newExam, opt3: e.target.value })} className="px-3.5 py-2.5 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 text-sm" />
+            <select value={newExam.correctIndex} onChange={(e) => setNewExam({ ...newExam, correctIndex: Number(e.target.value) })} className="px-3.5 py-2.5 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 text-sm">
+              <option value={0}>সঠিক উত্তর: অপশন ১</option>
+              <option value={1}>সঠিক উত্তর: অপশন ২</option>
+              <option value={2}>সঠিক উত্তর: অপশন ৩</option>
+              <option value={3}>সঠিক উত্তর: অপশন ৪</option>
+            </select>
+            <div className="flex flex-wrap gap-2">
+              <button type="button" onClick={addDraftQuestion} className="px-4 py-2.5 rounded-xl border border-sky-500/40 text-sky-600 dark:text-sky-400 text-xs font-bold inline-flex items-center gap-1">
+                <Plus className="w-4 h-4" /> প্রশ্ন তালিকায় যোগ করুন ({draftExamQuestions.length})
+              </button>
+              <button type="submit" className="px-5 py-2.5 rounded-xl bg-sky-600 text-white text-xs font-bold">
+                পরীক্ষা প্রকাশ করুন
+              </button>
+            </div>
+            {draftExamQuestions.length > 0 && (
+              <div className="sm:col-span-2 p-3 rounded-2xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 space-y-2 text-xs">
+                <p className="font-bold">যুক্ত করা প্রশ্নসমূহ ({draftExamQuestions.length}টি):</p>
+                {draftExamQuestions.map((dq, idx) => (
+                  <div key={dq.id} className="flex justify-between items-center gap-2">
+                    <span className="truncate">{idx + 1}. {dq.question}</span>
+                    <button
+                      type="button"
+                      onClick={() => setDraftExamQuestions((prev) => prev.filter((x) => x.id !== dq.id))}
+                      className="text-rose-500 font-bold shrink-0"
+                    >
+                      সরান
+                    </button>
+                  </div>
+                ))}
+              </div>
+            )}
+          </form>
+
+          <div className="space-y-3">
+            {(data.exams as Exam[]).map((ex) => (
+              <div key={ex.id} className="p-4 rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 flex justify-between items-center gap-4">
+                <div>
+                  <h4 className="font-bold text-sm">{ex.title}</h4>
+                  <p className="text-xs text-slate-500">{ex.subject} · {ex.questions?.length || 0} টি প্রশ্ন · {ex.durationMinutes} মিনিট · {ex.totalMarks} নম্বর</p>
+                </div>
+                <button onClick={() => deleteExam(ex.id)} className="p-2 text-rose-500 hover:bg-rose-500/10 rounded-lg" aria-label="পরীক্ষা মুছুন">
+                  <Trash2 className="w-4 h-4" />
+                </button>
+              </div>
+            ))}
+          </div>
+        </div>
       )}
 
       {/* PAYMENTS VERIFICATION */}
       {section === 'payments' && (
         <div className="rounded-3xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-6 space-y-4">
-          <h3 className="font-bold text-lg">পেমেন্ট ও লেনদেন যাচাই (bKash / Nagad / Rocket / Bank)</h3>
+          <h3 className="font-bold text-lg">পেমেন্ট, কোর্স/বই ও ক্লোথ স্টোর অর্ডার যাচাই</h3>
           {data.payments.length === 0 ? (
-            <p className="text-sm text-slate-500">এখনো কোনো পেমেন্ট জমা পড়েনি।</p>
+            <p className="text-sm text-slate-500">এখনো কোনো পেমেন্ট বা অর্ডার জমা পড়েনি।</p>
           ) : (
             <div className="space-y-3">
               {(data.payments as Payment[]).map((p) => (
                 <div key={p.id} className="p-4 rounded-2xl border border-slate-200 dark:border-slate-800 flex flex-wrap justify-between items-center gap-4 text-xs">
-                  <div>
-                    <p className="font-bold text-sm">{p.userName} — {p.itemTitle}</p>
+                  <div className="space-y-1">
+                    <p className="font-bold text-sm">
+                      {p.userName} — {p.itemTitle}{' '}
+                      <span className="text-[11px] font-semibold text-sky-600">({p.itemType})</span>
+                    </p>
                     <p className="text-slate-500">{p.method} · TrxID: {p.trxId} · ৳{p.amount} · {p.date}</p>
+                    {(p.userPhone || p.size || p.deliveryAddress) && (
+                      <p className="text-slate-600 dark:text-slate-300">
+                        {p.userPhone ? `মোবাইল: ${p.userPhone}` : ''}
+                        {p.size ? ` · সাইজ: ${p.size}` : ''}
+                        {p.deliveryAddress ? ` · ডেলিভারি ঠিকানা: ${p.deliveryAddress}` : ''}
+                      </p>
+                    )}
                   </div>
                   <div className="flex items-center gap-2">
                     <span className="font-bold">{p.status}</span>
@@ -648,68 +2424,122 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
 
       {/* ACADEMY SETTINGS */}
       {section === 'settings' && (
-        <form onSubmit={saveSettings} className="rounded-3xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-6 sm:p-8 space-y-5">
-          <h3 className="font-bold text-lg flex items-center gap-2"><Settings className="w-5 h-5 text-sky-500" /> ওয়েবসাইট লোগো, কভার, যোগাযোগ ও পেমেন্ট নম্বর</h3>
-          <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-            <div>
-              <label className="block text-xs font-semibold text-slate-500 mb-1">প্রতিষ্ঠানের নাম</label>
-              <input type="text" value={settingsForm.name} onChange={(e) => setSettingsForm({ ...settingsForm, name: e.target.value })} className="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 text-sm" />
+        <div className="space-y-6">
+          <form onSubmit={saveSettings} className="rounded-3xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-6 sm:p-8 space-y-5">
+            <h3 className="font-bold text-lg flex items-center gap-2"><Settings className="w-5 h-5 text-sky-500" /> ওয়েবসাইট লোগো, কভার, যোগাযোগ ও পেমেন্ট নম্বর</h3>
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+              <div>
+                <label className="block text-xs font-semibold text-slate-500 mb-1">প্রতিষ্ঠানের নাম</label>
+                <input type="text" value={settingsForm.name} onChange={(e) => setSettingsForm({ ...settingsForm, name: e.target.value })} className="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 text-sm" />
+              </div>
+              <div>
+                <label className="block text-xs font-semibold text-slate-500 mb-1">ট্যাগলাইন / স্লোগান</label>
+                <input type="text" value={settingsForm.tagline} onChange={(e) => setSettingsForm({ ...settingsForm, tagline: e.target.value })} className="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 text-sm" />
+              </div>
+              <div>
+                <label className="block text-xs font-semibold text-slate-500 mb-1">অফিসিয়াল হটলাইন নম্বর</label>
+                <input type="text" value={settingsForm.hotline} onChange={(e) => setSettingsForm({ ...settingsForm, hotline: e.target.value })} placeholder="আপনার আসল মোবাইল নম্বর লিখুন" className="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 text-sm" />
+              </div>
+              <div>
+                <label className="block text-xs font-semibold text-slate-500 mb-1">যোগাযোগের ইমেইল</label>
+                <input type="email" value={settingsForm.supportEmail} onChange={(e) => setSettingsForm({ ...settingsForm, supportEmail: e.target.value })} placeholder="support@..." className="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 text-sm" />
+              </div>
+              <div className="md:col-span-2">
+                <label className="block text-xs font-semibold text-slate-500 mb-1">মূল অফলাইন শাখার ঠিকানা</label>
+                <input type="text" value={settingsForm.mainAddress} onChange={(e) => setSettingsForm({ ...settingsForm, mainAddress: e.target.value })} placeholder="অফলাইন ব্রাঞ্চের সম্পূর্ণ ঠিকানা" className="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 text-sm" />
+              </div>
+              <div>
+                <label className="block text-xs font-semibold text-slate-500 mb-1">bKash নম্বর</label>
+                <input type="text" value={settingsForm.paymentBkash} onChange={(e) => setSettingsForm({ ...settingsForm, paymentBkash: e.target.value })} placeholder="bKash Personal / Merchant" className="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 text-sm" />
+              </div>
+              <div>
+                <label className="block text-xs font-semibold text-slate-500 mb-1">Nagad নম্বর</label>
+                <input type="text" value={settingsForm.paymentNagad} onChange={(e) => setSettingsForm({ ...settingsForm, paymentNagad: e.target.value })} placeholder="Nagad Number" className="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 text-sm" />
+              </div>
+              <div>
+                <label className="block text-xs font-semibold text-slate-500 mb-1">Rocket নম্বর</label>
+                <input type="text" value={settingsForm.paymentRocket} onChange={(e) => setSettingsForm({ ...settingsForm, paymentRocket: e.target.value })} placeholder="Rocket Number" className="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 text-sm" />
+              </div>
+              <div>
+                <label className="block text-xs font-semibold text-slate-500 mb-1">ব্যাংক অ্যাকাউন্ট তথ্য</label>
+                <input type="text" value={settingsForm.paymentBank} onChange={(e) => setSettingsForm({ ...settingsForm, paymentBank: e.target.value })} placeholder="Bank Name & Account No." className="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 text-sm" />
+              </div>
+              <div className="md:col-span-2">
+                <label className="block text-xs font-semibold text-slate-500 mb-1">প্রতিষ্ঠান সম্পর্কে সংক্ষিপ্ত বিবরণ (About Us)</label>
+                <textarea rows={2} value={settingsForm.aboutText} onChange={(e) => setSettingsForm({ ...settingsForm, aboutText: e.target.value })} className="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 text-sm" />
+              </div>
+              <div className="md:col-span-2 p-4 rounded-2xl bg-emerald-500/10 border border-emerald-500/30 space-y-2">
+                <label className="block text-xs font-extrabold text-emerald-700 dark:text-emerald-400 flex items-center gap-1.5">
+                  <Smartphone className="w-4 h-4" /> বইয়ের অ্যাপে প্রবেশ করুন (বইয়ের অ্যাপের এক্সটার্নাল লিংক)
+                </label>
+                <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                  এখানে লিংক দিলে ওয়েবসাইটের "বইয়ের অ্যাপে প্রবেশ করুন" বাটনে ক্লিক করলে সরাসরি ওই অ্যাপ বা লিংকে নিয়ে যাবে।
+                </p>
+                <input
+                  type="url"
+                  value={settingsForm.bookAppUrl || ''}
+                  onChange={(e) => setSettingsForm({ ...settingsForm, bookAppUrl: e.target.value })}
+                  placeholder="https://your-book-app-link.com"
+                  className="w-full px-3.5 py-2.5 rounded-xl border border-emerald-500/40 bg-white dark:bg-slate-950 text-sm font-mono"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-semibold text-slate-500 mb-1">ওয়েবসাইটের লোগো পরিবর্তন</label>
+                <label className="cursor-pointer px-4 py-2.5 rounded-xl border border-dashed border-slate-300 dark:border-slate-700 text-xs font-semibold flex items-center gap-2">
+                  <Upload className="w-4 h-4 text-sky-500" />
+                  <span>নতুন লোগো আপলোড করুন</span>
+                  <input type="file" accept="image/*" onChange={(e) => handleFileUpdate(e, 'logo')} className="hidden" />
+                </label>
+              </div>
+              <div>
+                <label className="block text-xs font-semibold text-slate-500 mb-1">হোমপেজ কভার ছবি পরিবর্তন</label>
+                <label className="cursor-pointer px-4 py-2.5 rounded-xl border border-dashed border-slate-300 dark:border-slate-700 text-xs font-semibold flex items-center gap-2">
+                  <Upload className="w-4 h-4 text-sky-500" />
+                  <span>নতুন কভার আপলোড করুন</span>
+                  <input type="file" accept="image/*" onChange={(e) => handleFileUpdate(e, 'heroCover')} className="hidden" />
+                </label>
+              </div>
+              <div>
+                <label className="block text-xs font-semibold text-slate-500 mb-1">শাহী AI হ্যান্ডসাম স্যার প্রোফাইল ছবি</label>
+                <label className="cursor-pointer px-4 py-2.5 rounded-xl border border-dashed border-slate-300 dark:border-slate-700 text-xs font-semibold flex items-center gap-2">
+                  <Upload className="w-4 h-4 text-sky-500" />
+                  <span>{settingsForm.maleTeacherAvatar ? 'স্যারের ছবি যুক্ত হয়েছে' : 'স্যারের ছবি আপলোড করুন'}</span>
+                  <input type="file" accept="image/*" onChange={(e) => handleFileUpdate(e, 'maleTeacherAvatar')} className="hidden" />
+                </label>
+              </div>
+              <div>
+                <label className="block text-xs font-semibold text-slate-500 mb-1">শাহী AI সম্মানিত ম্যাডাম প্রোফাইল ছবি</label>
+                <label className="cursor-pointer px-4 py-2.5 rounded-xl border border-dashed border-slate-300 dark:border-slate-700 text-xs font-semibold flex items-center gap-2">
+                  <Upload className="w-4 h-4 text-sky-500" />
+                  <span>{settingsForm.femaleTeacherAvatar ? 'ম্যাডামের ছবি যুক্ত হয়েছে' : 'ম্যাডামের ছবি আপলোড করুন'}</span>
+                  <input type="file" accept="image/*" onChange={(e) => handleFileUpdate(e, 'femaleTeacherAvatar')} className="hidden" />
+                </label>
+              </div>
             </div>
-            <div>
-              <label className="block text-xs font-semibold text-slate-500 mb-1">ট্যাগলাইন / স্লোগান</label>
-              <input type="text" value={settingsForm.tagline} onChange={(e) => setSettingsForm({ ...settingsForm, tagline: e.target.value })} className="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 text-sm" />
-            </div>
-            <div>
-              <label className="block text-xs font-semibold text-slate-500 mb-1">অফিসিয়াল হটলাইন নম্বর</label>
-              <input type="text" value={settingsForm.hotline} onChange={(e) => setSettingsForm({ ...settingsForm, hotline: e.target.value })} placeholder="আপনার আসল মোবাইল নম্বর লিখুন" className="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 text-sm" />
-            </div>
-            <div>
-              <label className="block text-xs font-semibold text-slate-500 mb-1">যোগাযোগের ইমেইল</label>
-              <input type="email" value={settingsForm.supportEmail} onChange={(e) => setSettingsForm({ ...settingsForm, supportEmail: e.target.value })} placeholder="support@..." className="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 text-sm" />
-            </div>
-            <div className="md:col-span-2">
-              <label className="block text-xs font-semibold text-slate-500 mb-1">মূল অফলাইন শাখার ঠিকানা</label>
-              <input type="text" value={settingsForm.mainAddress} onChange={(e) => setSettingsForm({ ...settingsForm, mainAddress: e.target.value })} placeholder="অফলাইন ব্রাঞ্চের সম্পূর্ণ ঠিকানা" className="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 text-sm" />
-            </div>
-            <div>
-              <label className="block text-xs font-semibold text-slate-500 mb-1">bKash নম্বর</label>
-              <input type="text" value={settingsForm.paymentBkash} onChange={(e) => setSettingsForm({ ...settingsForm, paymentBkash: e.target.value })} placeholder="bKash Personal / Merchant" className="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 text-sm" />
-            </div>
-            <div>
-              <label className="block text-xs font-semibold text-slate-500 mb-1">Nagad নম্বর</label>
-              <input type="text" value={settingsForm.paymentNagad} onChange={(e) => setSettingsForm({ ...settingsForm, paymentNagad: e.target.value })} placeholder="Nagad Number" className="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 text-sm" />
-            </div>
-            <div>
-              <label className="block text-xs font-semibold text-slate-500 mb-1">Rocket নম্বর</label>
-              <input type="text" value={settingsForm.paymentRocket} onChange={(e) => setSettingsForm({ ...settingsForm, paymentRocket: e.target.value })} placeholder="Rocket Number" className="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 text-sm" />
-            </div>
-            <div>
-              <label className="block text-xs font-semibold text-slate-500 mb-1">ব্যাংক অ্যাকাউন্ট তথ্য</label>
-              <input type="text" value={settingsForm.paymentBank} onChange={(e) => setSettingsForm({ ...settingsForm, paymentBank: e.target.value })} placeholder="Bank Name & Account No." className="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 text-sm" />
-            </div>
-            <div className="md:col-span-2">
-              <label className="block text-xs font-semibold text-slate-500 mb-1">প্রতিষ্ঠান সম্পর্কে সংক্ষিপ্ত বিবরণ (About Us)</label>
-              <textarea rows={2} value={settingsForm.aboutText} onChange={(e) => setSettingsForm({ ...settingsForm, aboutText: e.target.value })} className="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 text-sm" />
-            </div>
-            <div>
-              <label className="block text-xs font-semibold text-slate-500 mb-1">ওয়েবসাইটের লোগো পরিবর্তন</label>
-              <label className="cursor-pointer px-4 py-2.5 rounded-xl border border-dashed border-slate-300 dark:border-slate-700 text-xs font-semibold flex items-center gap-2">
-                <Upload className="w-4 h-4 text-sky-500" />
-                <span>নতুন লোগো আপলোড করুন</span>
-                <input type="file" accept="image/*" onChange={(e) => handleFileUpdate(e, 'logo')} className="hidden" />
-              </label>
-            </div>
-            <div>
-              <label className="block text-xs font-semibold text-slate-500 mb-1">হোমপেজ কভার ছবি পরিবর্তন</label>
-              <label className="cursor-pointer px-4 py-2.5 rounded-xl border border-dashed border-slate-300 dark:border-slate-700 text-xs font-semibold flex items-center gap-2">
-                <Upload className="w-4 h-4 text-sky-500" />
-                <span>নতুন কভার আপলোড করুন</span>
-                <input type="file" accept="image/*" onChange={(e) => handleFileUpdate(e, 'heroCover')} className="hidden" />
+            <button type="submit" className="px-6 py-3 rounded-xl bg-sky-600 text-white text-sm font-bold">সেটিংস সংরক্ষণ করুন</button>
+          </form>
+
+          <div className="rounded-3xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-6 space-y-3">
+            <h4 className="font-bold text-base">স্থায়ী ডেটা ব্যাকআপ ও পুনরুদ্ধার (Cloud / JSON File)</h4>
+            <p className="text-xs text-slate-500">
+              যেকোনো সময় সম্পূর্ণ ওয়েবসাইটের ব্যাকআপ ডাউনলোড করে রাখতে পারেন অথবা পূর্বের ব্যাকআপ ফাইল আপলোড করে ফিরিয়ে আনতে পারেন।
+            </p>
+            <div className="flex flex-wrap gap-3">
+              <button
+                type="button"
+                onClick={downloadJsonBackup}
+                className="px-4 py-2.5 rounded-xl bg-sky-600 text-white text-xs font-bold inline-flex items-center gap-2"
+              >
+                <Download className="w-4 h-4" /> সম্পূর্ণ ব্যাকআপ ডাউনলোড করুন (.json)
+              </button>
+              <label className="cursor-pointer px-4 py-2.5 rounded-xl border border-dashed border-slate-300 dark:border-slate-700 text-xs font-bold inline-flex items-center gap-2">
+                <Upload className="w-4 h-4 text-emerald-500" />
+                <span>ব্যাকআপ ফাইল থেকে পুনরুদ্ধার করুন (.json)</span>
+                <input type="file" accept=".json,application/json" onChange={restoreJsonBackup} className="hidden" />
               </label>
             </div>
           </div>
-          <button type="submit" className="px-6 py-3 rounded-xl bg-sky-600 text-white text-sm font-bold">সেটিংস সংরক্ষণ করুন</button>
-        </form>
+        </div>
       )}
 
       {/* AUDIT LOGS */}
@@ -726,6 +2556,112 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
           ))}
         </div>
       )}
+
+      {/* ARTICLES & BLOGS MANAGEMENT */}
+      {section === 'articles' && (
+        <div className="space-y-6">
+          <div className="rounded-3xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-6 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+            <div>
+              <h3 className="font-bold text-lg flex items-center gap-2">
+                <Newspaper className="w-5 h-5 text-sky-500" /> আর্টিকেল ও ব্লগ প্রকাশনা
+              </h3>
+              <p className="text-xs text-slate-500 mt-1">
+                হ্যাশট্যাগসহ আর্টিকেল বা ব্লগ লিখুন, গ্যালারি থেকে থাম্বনেল দিন অথবা ওয়েবসাইট থেকেই স্বয়ংক্রিয় ব্যানার তৈরি করুন
+              </p>
+            </div>
+            <div className="flex flex-wrap gap-2">
+              <button
+                type="button"
+                onClick={() => { setArticleInitialType('Article'); setArticleModalOpen(true); }}
+                className="px-4 py-2.5 rounded-xl bg-sky-600 hover:bg-sky-700 text-white text-xs font-bold inline-flex items-center gap-1.5"
+              >
+                <Plus className="w-4 h-4" /> নতুন আর্টিকেল লিখুন
+              </button>
+              <button
+                type="button"
+                onClick={() => { setArticleInitialType('Blog'); setArticleModalOpen(true); }}
+                className="px-4 py-2.5 rounded-xl bg-amber-500 hover:bg-amber-600 text-slate-950 text-xs font-extrabold inline-flex items-center gap-1.5"
+              >
+                <Sparkles className="w-4 h-4" /> নতুন ব্লগ লিখুন
+              </button>
+            </div>
+          </div>
+
+          {(data.posts || []).length === 0 ? (
+            <div className="rounded-3xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-12 text-center space-y-2">
+              <Newspaper className="w-10 h-10 text-slate-400 mx-auto" />
+              <p className="font-bold">এখনো কোনো আর্টিকেল বা ব্লগ প্রকাশিত হয়নি</p>
+            </div>
+          ) : (
+            <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
+              {(data.posts || []).map((p: any) => (
+                <div key={p.id} className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 overflow-hidden flex flex-col justify-between">
+                  <div>
+                    {p.thumbnail && isSafeUrl(p.thumbnail) && (
+                      <div className="aspect-video bg-slate-100 dark:bg-slate-950 overflow-hidden">
+                        <img src={p.thumbnail} alt={p.title} className="w-full h-full object-cover" />
+                      </div>
+                    )}
+                    <div className="p-4 space-y-2">
+                      <div className="flex items-center justify-between text-[11px] text-slate-500">
+                        <span className="font-bold text-sky-600 dark:text-sky-400">{p.type === 'Blog' ? 'ব্লগ' : 'আর্টিকেল'} · {p.category}</span>
+                        <span className="flex items-center gap-1"><Eye className="w-3.5 h-3.5" /> {p.reads || 0}</span>
+                      </div>
+                      <h4 className="font-bold text-sm">{p.title}</h4>
+                      <p className="text-xs text-slate-500">লেখক: {p.author} ({p.authorRole || 'Admin'}) · {p.date}</p>
+                      {Array.isArray(p.tags) && p.tags.length > 0 && (
+                        <div className="flex flex-wrap gap-1 pt-1">
+                          {p.tags.map((t: string, i: number) => (
+                            <span key={i} className="px-2 py-0.5 rounded-md bg-amber-500/10 text-amber-600 dark:text-amber-400 text-[10px] font-bold">
+                              {t}
+                            </span>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  </div>
+                  <div className="px-4 py-3 border-t border-slate-100 dark:border-slate-800 flex justify-end">
+                    <button
+                      type="button"
+                      onClick={() => deletePost(p.id)}
+                      className="text-xs text-rose-500 hover:underline font-bold inline-flex items-center gap-1"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" /> মুছে ফেলুন
+                    </button>
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* KNOWLEDGE & ENTERTAINMENT MANAGEMENT */}
+      {section === 'entertainment' && (
+        <AdminEntertainmentManager
+          authToken={authToken}
+          categories={data.entertainmentCategories || DEFAULT_ENTERTAINMENT_CATEGORIES}
+          videos={data.entertainmentVideos || []}
+          seriesList={data.entertainmentSeries || []}
+          episodes={data.entertainmentEpisodes || []}
+          featuredContent={data.entertainmentFeaturedContent || DEFAULT_ENTERTAINMENT_FEATURED}
+          onRefresh={() => {
+            loadOverview(true);
+            onRefreshPublic();
+          }}
+          onNotify={onNotify}
+        />
+      )}
+
+      <ArticleEditorModal
+        open={articleModalOpen}
+        authorName={currentUser.name}
+        authToken={authToken}
+        initialType={articleInitialType}
+        onClose={() => setArticleModalOpen(false)}
+        onSuccess={() => { loadOverview(true); onRefreshPublic(); }}
+        onNotify={onNotify}
+      />
     </div>
   );
 };
