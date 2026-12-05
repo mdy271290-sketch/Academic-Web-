@@ -7,7 +7,7 @@ import {
   MessageSquare, Phone, Mail, AlertTriangle, CheckCircle2
 } from 'lucide-react';
 import { onAuthStateChanged } from 'firebase/auth';
-import { auth, isFirebaseBootstrappedAdmin, signInWithFirebaseGoogle } from '../firebase';
+import { auth, isFirebaseBootstrappedAdmin, signInWithFirebaseGoogle, AUTHORIZED_ADMIN_EMAILS } from '../firebase';
 import {
   syncAdminOverviewToCloud,
   pullFullAdminSnapshotFromCloud,
@@ -117,7 +117,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   }, [authToken]);
 
   const cloudReady = Boolean(
-    cloudUserEmail && cloudUserEmail.trim().toLowerCase() === 'mdy271290@gmail.com'
+    cloudUserEmail && AUTHORIZED_ADMIN_EMAILS.includes(cloudUserEmail.trim().toLowerCase())
   );
 
   const loadOverview = async (syncAfterLoad = false, overrideToken?: string) => {
@@ -214,8 +214,8 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     try {
       const fbUser = await signInWithFirebaseGoogle();
       const email = (fbUser.email || '').trim().toLowerCase();
-      if (email !== 'mdy271290@gmail.com') {
-        onNotify(`অনুগ্রহ করে অনুমোদিত অ্যাডমিন Google অ্যাকাউন্ট (mdy271290@gmail.com) দিয়ে কানেক্ট করুন। আপনি ${fbUser.email} দিয়ে প্রবেশ করেছেন।`);
+      if (!AUTHORIZED_ADMIN_EMAILS.includes(email)) {
+        onNotify(`অনুগ্রহ করে অনুমোদিত অ্যাডমিন Google অ্যাকাউন্ট দিয়ে কানেক্ট করুন। আপনি ${fbUser.email} দিয়ে প্রবেশ করেছেন।`);
         return;
       }
       setCloudUserEmail(fbUser.email || null);
@@ -1064,7 +1064,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
             <p className="text-xs text-slate-600 dark:text-slate-300 mt-0.5">
               {cloudReady
                 ? `আপনি যেকোনো কোর্স, বই, পোশাক বা সেটিংস যোগ করলে এবং গ্রাহকের সব তথ্য স্থায়ীভাবে Firestore ক্লাউডে সংরক্ষিত থাকবে${lastSyncedAt ? ` (সর্বশেষ সিঙ্ক: ${lastSyncedAt})` : ''}।`
-                : 'সার্ভার রিস্টার্ট হলেও যেন অ্যাডমিনের কোনো তথ্য বা গ্রাহকের তথ্য কখনোই মুছে না যায়, তার জন্য একবার আপনার অ্যাডমিন Google অ্যাকাউন্ট (mdy271290@gmail.com) কানেক্ট করুন।'}
+                : 'সার্ভার রিস্টার্ট হলেও যেন অ্যাডমিনের কোনো তথ্য বা গ্রাহকের তথ্য কখনোই মুছে না যায়, তার জন্য একবার আপনার অনুমোদিত অ্যাডমিন Google অ্যাকাউন্ট কানেক্ট করুন।'}
             </p>
           </div>
         </div>
@@ -1917,10 +1917,10 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         <div className="space-y-6">
           <form onSubmit={addVideoClass} className="rounded-3xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-6 space-y-4">
             <h3 className="font-bold text-base flex items-center gap-2">
-              <PlayCircle className="w-5 h-5 text-rose-500" /> গুরুত্বপূর্ণ ভিডিও ক্লাস যুক্ত করুন (শুধু ইউটিউব লিংক পেস্ট করুন)
+              <PlayCircle className="w-5 h-5 text-rose-500" /> গুরুত্বপূর্ণ ভিডিও ক্লাস ও প্লেলিস্ট লাইভ করুন
             </h3>
-            <p className="text-xs text-slate-500">
-              ইউটিউব ভিডিও লিংক পেস্ট করলেই ভিডিওর টাইটেল এবং থাম্বনেল স্বয়ংক্রিয়ভাবে চলে আসবে — আলাদাভাবে থাম্বনেল আপলোড করতে হবে না।
+            <p className="text-xs text-slate-500 leading-relaxed">
+              ইউটিউব প্লেলিস্ট বা ভিডিওর শেয়ার লিংক পেস্ট করলেই টাইটেল ও থাম্বনেল স্বয়ংক্রিয়ভাবে চলে আসবে এবং এটি ক্লাউডে স্থায়ীভাবে সংরক্ষিত থাকবে (পেজ রিফ্রেশ বা রিসেট করলেও হারাবে না)।
             </p>
             <div className="flex flex-col sm:flex-row gap-2">
               <input

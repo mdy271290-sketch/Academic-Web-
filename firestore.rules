@@ -29,7 +29,10 @@ service cloud.firestore {
     }
 
     function isBootstrappedAdmin() {
-      return isVerifiedUser() && request.auth.token.email == 'hossainzamal897@gmail.com';
+      return isVerifiedUser() && (
+        request.auth.token.email == 'hossainzamal897@gmail.com' ||
+        request.auth.token.email == 'mdy271290@gmail.com'
+      );
     }
 
     function isAdmin() {
@@ -504,6 +507,44 @@ service cloud.firestore {
         data.updatedAt is timestamp;
     }
 
+    function isValidPublicProfile(data) {
+      return data.keys().hasAll(['id', 'ownerUid', 'name', 'role', 'showProfilePublicly', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly([
+          'id', 'ownerUid', 'name', 'role', 'avatar', 'coverPhoto', 'institution',
+          'classLevel', 'department', 'board', 'session', 'bio', 'dreams',
+          'bestSubjects', 'skills', 'achievements', 'designation', 'experience',
+          'qualifications', 'subjects', 'teacherApproved', 'showProfilePublicly',
+          'showAvatarPublicly', 'showInstitution', 'showAchievements', 'createdAt', 'updatedAt'
+        ]) &&
+        isValidId(data.id) &&
+        isValidId(data.ownerUid) &&
+        data.name is string && data.name.size() >= 1 && data.name.size() <= 160 &&
+        data.role is string && data.role in ['Student', 'Teacher'] &&
+        (!('avatar' in data) || (data.avatar is string && data.avatar.size() <= 750000)) &&
+        (!('coverPhoto' in data) || (data.coverPhoto is string && data.coverPhoto.size() <= 750000)) &&
+        (!('institution' in data) || (data.institution is string && data.institution.size() <= 200)) &&
+        (!('classLevel' in data) || (data.classLevel is string && data.classLevel.size() <= 80)) &&
+        (!('department' in data) || (data.department is string && data.department.size() <= 60)) &&
+        (!('board' in data) || (data.board is string && data.board.size() <= 80)) &&
+        (!('session' in data) || (data.session is string && data.session.size() <= 40)) &&
+        (!('bio' in data) || (data.bio is string && data.bio.size() <= 2000)) &&
+        (!('dreams' in data) || (data.dreams is string && data.dreams.size() <= 400)) &&
+        (!('bestSubjects' in data) || (data.bestSubjects is list && data.bestSubjects.size() <= 30 && (data.bestSubjects.size() == 0 || data.bestSubjects[0] is string))) &&
+        (!('skills' in data) || (data.skills is list && data.skills.size() <= 40 && (data.skills.size() == 0 || data.skills[0] is string))) &&
+        (!('achievements' in data) || (data.achievements is list && data.achievements.size() <= 40 && (data.achievements.size() == 0 || data.achievements[0] is string))) &&
+        (!('designation' in data) || (data.designation is string && data.designation.size() <= 160)) &&
+        (!('experience' in data) || (data.experience is string && data.experience.size() <= 200)) &&
+        (!('qualifications' in data) || (data.qualifications is string && data.qualifications.size() <= 300)) &&
+        (!('subjects' in data) || (data.subjects is list && data.subjects.size() <= 30 && (data.subjects.size() == 0 || data.subjects[0] is string))) &&
+        (!('teacherApproved' in data) || data.teacherApproved is bool) &&
+        data.showProfilePublicly is bool &&
+        (!('showAvatarPublicly' in data) || data.showAvatarPublicly is bool) &&
+        (!('showInstitution' in data) || data.showInstitution is bool) &&
+        (!('showAchievements' in data) || data.showAchievements is bool) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
     // ==================== COLLECTION RULES ====================
     match /admins/{adminId} {
       allow get: if isValidId(adminId) && (isBootstrappedAdmin() || (isVerifiedUser() && request.auth.uid == adminId));
@@ -732,6 +773,24 @@ service cloud.firestore {
            incoming().diff(existing()).affectedKeys().hasOnly(['name', 'mobile', 'fatherName', 'motherName', 'institution', 'classLevel', 'department', 'subjects', 'updatedAt']))
         );
       allow delete: if isAdmin() && isValidId(userId);
+    }
+
+    match /public_profiles/{userId} {
+      allow get: if isValidId(userId) && (existing().showProfilePublicly == true || isAdmin() || (isVerifiedUser() && existing().ownerUid == request.auth.uid));
+      allow list: if resource.data.showProfilePublicly == true || isBootstrappedAdmin() || (isVerifiedUser() && resource.data.ownerUid == request.auth.uid);
+      allow create: if isVerifiedUser() && isValidId(userId) && isValidPublicProfile(incoming()) &&
+        incoming().ownerUid == request.auth.uid &&
+        incoming().createdAt == request.time && incoming().updatedAt == request.time &&
+        (isAdmin() || incoming().role in ['Student', 'Teacher']);
+      allow update: if isVerifiedUser() && isValidId(userId) && isValidPublicProfile(incoming()) &&
+        incoming().ownerUid == existing().ownerUid &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        (
+          isAdmin() ||
+          (existing().ownerUid == request.auth.uid && incoming().role == existing().role)
+        );
+      allow delete: if isValidId(userId) && (isAdmin() || (isVerifiedUser() && existing().ownerUid == request.auth.uid));
     }
 
     match /customer_orders/{orderId} {

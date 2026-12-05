@@ -29,7 +29,18 @@ const DATA_DIR = path.resolve(__dirname, 'data');
 const ENT_UPLOAD_DIR = path.resolve(DATA_DIR, 'uploads', 'entertainment');
 const DB_FILE = path.join(DATA_DIR, 'academy-db.json');
 const SECRET_FILE = path.join(DATA_DIR, '.session-secret');
-const ADMIN_EMAIL = (process.env.ADMIN_EMAIL || 'Hossainzamal897@gmail.com').trim().toLowerCase();
+const AUTHORIZED_ADMIN_EMAILS = [
+  'hossainzamal897@gmail.com',
+  'mdy271290@gmail.com',
+  (process.env.ADMIN_EMAIL || '').trim().toLowerCase(),
+].filter(Boolean);
+
+const ADMIN_EMAIL = AUTHORIZED_ADMIN_EMAILS[0];
+
+function isAuthorizedAdminEmail(email?: string | null): boolean {
+  if (!email) return false;
+  return AUTHORIZED_ADMIN_EMAILS.includes(email.trim().toLowerCase());
+}
 
 function loadOrCreateSessionSecret(): string {
   const envSecret = (process.env.SESSION_SECRET || '').trim();
@@ -143,7 +154,7 @@ const DEFAULT_DB: DBState = {
     name: 'Excellence Teaching Home',
     tagline: 'স্বপ্নের পথে, সাফল্যের সাথে...',
     logo: '/assets/aistudio/file_000000008f1c8211bb552cf4723f1ea2_c9979488.png',
-    heroCover: '/assets/aistudio/file_00000000e1fc8211bd15289d39549a91_e70c6c8b.png',
+    heroCover: '/assets/aistudio/________________e6daf52f.png',
     hotline: '',
     supportEmail: '',
     mainAddress: '',
@@ -327,7 +338,7 @@ function requireAdmin(req: AuthRequest, res: Response, next: NextFunction) {
     return res.status(401).json({ success: false, message: 'Authentication required.' });
   }
   const isAuthorizedAdmin =
-    req.authUser.role === 'Admin' && req.authUser.email.trim().toLowerCase() === ADMIN_EMAIL;
+    req.authUser.role === 'Admin' && isAuthorizedAdminEmail(req.authUser.email);
   if (!isAuthorizedAdmin) {
     return res.status(403).json({ success: false, message: 'শুধুমাত্র অনুমোদিত সুপার অ্যাডমিন এই অংশটি ব্যবহার করতে পারবেন।' });
   }
@@ -339,7 +350,7 @@ function requireTeacherOrAdmin(req: AuthRequest, res: Response, next: NextFuncti
     return res.status(401).json({ success: false, message: 'Authentication required.' });
   }
   const isAuthorized =
-    (req.authUser.role === 'Admin' && req.authUser.email.trim().toLowerCase() === ADMIN_EMAIL) ||
+    (req.authUser.role === 'Admin' && isAuthorizedAdminEmail(req.authUser.email)) ||
     req.authUser.role === 'Teacher';
   if (!isAuthorized) {
     return res.status(403).json({ success: false, message: 'Teacher or Admin permission required.' });
@@ -1389,13 +1400,13 @@ async function startServer() {
       (u) => (u.ownerUid && u.ownerUid === verifiedUid) || u.email.trim().toLowerCase() === verifiedEmail
     );
 
-    if (verifiedEmail === ADMIN_EMAIL) {
+    if (isAuthorizedAdminEmail(verifiedEmail)) {
       if (!user) {
         user = {
           id: `u-admin-${verifiedUid.slice(0, 12)}`,
           ownerUid: verifiedUid,
           name: verifiedName || 'Academy Super Admin',
-          email: ADMIN_EMAIL,
+          email: verifiedEmail,
           mobile: '',
           role: 'Admin',
           fatherName: '',
@@ -1507,8 +1518,8 @@ async function startServer() {
 
     let user = db.users.find((u) => u.email.trim().toLowerCase() === email);
 
-    // Special strict verification if attempting to sign into ADMIN_EMAIL
-    if (email === ADMIN_EMAIL) {
+    // Special strict verification if attempting to sign into authorized admin email
+    if (isAuthorizedAdminEmail(email)) {
       const envPasscode = (process.env.ADMIN_PASSCODE || '').trim();
       if (envPasscode) {
         if (!password || password !== envPasscode) {
@@ -1540,7 +1551,7 @@ async function startServer() {
           user = {
             id: `u-admin-${Date.now()}`,
             name: 'Academy Super Admin',
-            email: ADMIN_EMAIL,
+            email,
             mobile: '',
             passwordHash: hashPassword(claimPassword),
             role: 'Admin',
@@ -1582,7 +1593,7 @@ async function startServer() {
         user = {
           id: `u-admin-${Date.now()}`,
           name: 'Academy Super Admin',
-          email: ADMIN_EMAIL,
+          email,
           mobile: '',
           role: 'Admin',
           fatherName: '',
@@ -3511,7 +3522,7 @@ ${persona}
         const prev =
           userMap.get(u.id) ||
           (emailLower ? db.users.find((x) => x.email && x.email.trim().toLowerCase() === emailLower) : undefined);
-        const isAuthAdmin = emailLower === ADMIN_EMAIL;
+        const isAuthAdmin = isAuthorizedAdminEmail(emailLower);
         const normalizedPrivacy = u.privacy && typeof u.privacy === 'object'
           ? u.privacy
           : {
@@ -3544,6 +3555,7 @@ ${persona}
       db.users = Array.from(userMap.values());
     }
 
+    saveDB();
     addAuditLog(req.authUser!.name, `Restored academy data from ${replaceMode ? 'backup' : 'cloud'} snapshot`);
     res.json({ success: true, message: 'সকল তথ্য সফলভাবে পুনরুদ্ধার হয়েছে!' });
   });

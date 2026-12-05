@@ -339,17 +339,7 @@ export async function syncAdminOverviewToCloud(
       }
     }
 
-    if (pruneOrphans) {
-      for (const existingId of existingMap.keys()) {
-        if (!currentIds.has(existingId)) {
-          try {
-            await deleteDoc(doc(db, colName, existingId));
-          } catch (err) {
-            console.warn(`Firestore prune warning at ${colName}/${existingId}:`, err);
-          }
-        }
-      }
-    }
+    // Deletions are strictly explicit via deleteCloudItem() so no restart or refresh can ever wipe data.
   };
 
   // 1. Academy Settings + Entertainment Featured Config

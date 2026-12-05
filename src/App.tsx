@@ -20,7 +20,7 @@ import {
   syncInquiryDirectToCloud,
   syncOrderDirectToCloud,
 } from './utils/cloudSync';
-import { auth, isFirebaseBootstrappedAdmin, signOutFirebaseGoogle } from './firebase';
+import { auth, isFirebaseBootstrappedAdmin, signOutFirebaseGoogle, AUTHORIZED_ADMIN_EMAILS } from './firebase';
 import { AuthModal } from './components/AuthModal';
 import { ReaderAppView } from './components/ReaderAppView';
 import { ClothStoreView } from './components/ClothStoreView';
@@ -153,7 +153,7 @@ export default function App() {
     if (!fbUser || !fbUser.emailVerified) return '';
     try {
       const idToken = await fbUser.getIdToken();
-      const isAdminEmail = (fbUser.email || '').trim().toLowerCase() === 'mdy271290@gmail.com';
+      const isAdminEmail = AUTHORIZED_ADMIN_EMAILS.includes((fbUser.email || '').trim().toLowerCase());
       const cloudProfile = isAdminEmail ? null : await fetchMyUserProfileFromCloud(fbUser.uid);
       const res = await fetch('/api/auth/firebase-session', {
         method: 'POST',
@@ -283,15 +283,17 @@ export default function App() {
   };
 
   const mergeById = <T extends { id?: string }>(primary: T[] = [], fallback: T[] = []): T[] => {
-    const seen = new Set(primary.map((item) => item?.id).filter(Boolean));
-    const merged = [...primary];
+    const map = new Map<string, T>();
     for (const item of fallback) {
-      if (item?.id && !seen.has(item.id)) {
-        seen.add(item.id);
-        merged.push(item);
+      if (item?.id) map.set(item.id, item);
+    }
+    for (const item of primary) {
+      if (item?.id) {
+        const existing = map.get(item.id);
+        map.set(item.id, { ...(existing || {}), ...item });
       }
     }
-    return merged;
+    return Array.from(map.values());
   };
 
   const fetchPublicState = async () => {
@@ -308,7 +310,7 @@ export default function App() {
           name: 'Excellence Teaching Home',
           tagline: 'অনলাইন ও অফলাইন শিক্ষা প্ল্যাটফর্ম',
           logo: '',
-          heroCover: '',
+          heroCover: '/assets/aistudio/________________e6daf52f.png',
           hotline: '',
           supportEmail: '',
           mainAddress: '',
@@ -338,51 +340,49 @@ export default function App() {
       };
 
       if (cloudData) {
-        base.courses = mergeById(base.courses, cloudData.courses);
-        base.academicBooks = mergeById(base.academicBooks, cloudData.academicBooks);
-        base.readerBooks = mergeById(base.readerBooks, cloudData.readerBooks);
-        base.videoClasses = mergeById(base.videoClasses || [], cloudData.videoClasses);
-        base.clothProducts = mergeById(base.clothProducts || [], cloudData.clothProducts);
-        base.resources = mergeById(base.resources, cloudData.resources);
-        base.offlineBranches = mergeById(base.offlineBranches, cloudData.offlineBranches);
-        base.offlineBatches = mergeById(base.offlineBatches, cloudData.offlineBatches);
-        base.exams = mergeById(base.exams, cloudData.exams);
-        base.posts = mergeById(base.posts, cloudData.posts);
-        base.notifications = mergeById(base.notifications, cloudData.notifications);
-        base.entertainmentVideos = mergeById(base.entertainmentVideos || [], cloudData.entertainmentVideos);
-        base.entertainmentSeries = mergeById(base.entertainmentSeries || [], cloudData.entertainmentSeries);
-        base.entertainmentEpisodes = mergeById(base.entertainmentEpisodes || [], cloudData.entertainmentEpisodes);
+        base.courses = mergeById(cloudData.courses, base.courses);
+        base.academicBooks = mergeById(cloudData.academicBooks, base.academicBooks);
+        base.readerBooks = mergeById(cloudData.readerBooks, base.readerBooks);
+        base.videoClasses = mergeById(cloudData.videoClasses, base.videoClasses || []);
+        base.clothProducts = mergeById(cloudData.clothProducts, base.clothProducts || []);
+        base.resources = mergeById(cloudData.resources, base.resources);
+        base.offlineBranches = mergeById(cloudData.offlineBranches, base.offlineBranches);
+        base.offlineBatches = mergeById(cloudData.offlineBatches, base.offlineBatches);
+        base.exams = mergeById(cloudData.exams, base.exams);
+        base.posts = mergeById(cloudData.posts, base.posts);
+        base.notifications = mergeById(cloudData.notifications, base.notifications);
+        base.entertainmentVideos = mergeById(cloudData.entertainmentVideos, base.entertainmentVideos || []);
+        base.entertainmentSeries = mergeById(cloudData.entertainmentSeries, base.entertainmentSeries || []);
+        base.entertainmentEpisodes = mergeById(cloudData.entertainmentEpisodes, base.entertainmentEpisodes || []);
         if (Array.isArray(cloudData.skillCategories) && cloudData.skillCategories.length > 0) {
-          base.skillCategories = mergeById(base.skillCategories || [], cloudData.skillCategories);
+          base.skillCategories = mergeById(cloudData.skillCategories, base.skillCategories || []);
         }
-        base.skillSubmissions = mergeById(base.skillSubmissions || [], cloudData.skillSubmissions);
-        base.teachers = mergeById(base.teachers || [], cloudData.teachers || []);
-        base.students = mergeById(base.students || [], cloudData.students || []);
+        base.skillSubmissions = mergeById(cloudData.skillSubmissions, base.skillSubmissions || []);
+        base.teachers = mergeById(cloudData.teachers || [], base.teachers || []);
+        base.students = mergeById(cloudData.students || [], base.students || []);
 
         if (cloudData.academySettings) {
           const cs = cloudData.academySettings;
           const s = base.academySettings;
-          const serverLooksReset =
-            (!serverRes?.courses?.length && !serverRes?.academicBooks?.length && !serverRes?.readerBooks?.length && !s.hotline);
           base.academySettings = {
             ...s,
-            name: serverLooksReset && cs.name ? cs.name : s.name,
-            tagline: (serverLooksReset || !s.tagline) && cs.tagline ? cs.tagline : s.tagline,
-            logo: (!s.logo || serverLooksReset) && cs.logo ? cs.logo : s.logo,
-            heroCover: (!s.heroCover || serverLooksReset) && cs.heroCover ? cs.heroCover : s.heroCover,
-            hotline: s.hotline || cs.hotline || '',
-            supportEmail: s.supportEmail || cs.supportEmail || '',
-            mainAddress: s.mainAddress || cs.mainAddress || '',
-            aboutText: (serverLooksReset || !s.aboutText) && cs.aboutText ? cs.aboutText : s.aboutText,
-            paymentBkash: s.paymentBkash || cs.paymentBkash || '',
-            paymentNagad: s.paymentNagad || cs.paymentNagad || '',
-            paymentRocket: s.paymentRocket || cs.paymentRocket || '',
-            paymentBank: s.paymentBank || cs.paymentBank || '',
-            bookAppUrl: s.bookAppUrl || cs.bookAppUrl || '',
-            maleTeacherAvatar: s.maleTeacherAvatar || cs.maleTeacherAvatar || '',
-            femaleTeacherAvatar: s.femaleTeacherAvatar || cs.femaleTeacherAvatar || '',
+            name: cs.name || s.name,
+            tagline: cs.tagline || s.tagline,
+            logo: cs.logo || s.logo,
+            heroCover: cs.heroCover || s.heroCover,
+            hotline: cs.hotline || s.hotline || '',
+            supportEmail: cs.supportEmail || s.supportEmail || '',
+            mainAddress: cs.mainAddress || s.mainAddress || '',
+            aboutText: cs.aboutText || s.aboutText || '',
+            paymentBkash: cs.paymentBkash || s.paymentBkash || '',
+            paymentNagad: cs.paymentNagad || s.paymentNagad || '',
+            paymentRocket: cs.paymentRocket || s.paymentRocket || '',
+            paymentBank: cs.paymentBank || s.paymentBank || '',
+            bookAppUrl: cs.bookAppUrl || s.bookAppUrl || '',
+            maleTeacherAvatar: cs.maleTeacherAvatar || s.maleTeacherAvatar || '',
+            femaleTeacherAvatar: cs.femaleTeacherAvatar || s.femaleTeacherAvatar || '',
           };
-          if (serverLooksReset && cs.featuredHeroMode) {
+          if (cs.featuredHeroMode) {
             base.entertainmentFeaturedContent = {
               heroMode: cs.featuredHeroMode,
               heroVideoId: cs.featuredHeroVideoId || '',
@@ -945,7 +945,7 @@ export default function App() {
               </div>
               <div className="lg:col-span-6 min-h-[260px] lg:min-h-[420px] relative bg-slate-100 dark:bg-slate-950">
                 <img
-                  src={isSafeUrl(settings.heroCover) ? settings.heroCover : '/assets/aistudio/file_00000000e1fc8211bd15289d39549a91_e70c6c8b.png'}
+                  src={isSafeUrl(settings.heroCover) ? settings.heroCover : '/assets/aistudio/________________e6daf52f.png'}
                   alt={settings.name}
                   className="w-full h-full object-cover"
                 />

@@ -4,7 +4,7 @@ import { X, Mail, Phone, Lock, UserPlus, ArrowRight, Upload, CheckCircle2, KeyRo
 import { User } from '../types';
 import { readFileAsDataUrl } from '../utils/coverGenerator';
 import { CharacterAvatarModal } from './CharacterAvatarModal';
-import { auth, signInWithFirebaseGoogle } from '../firebase';
+import { auth, signInWithFirebaseGoogle, AUTHORIZED_ADMIN_EMAILS } from '../firebase';
 import { fetchMyUserProfileFromCloud, syncUserProfileDirectToCloud } from '../utils/cloudSync';
 
 interface AuthModalProps {
@@ -183,7 +183,8 @@ export const AuthModal: React.FC<AuthModalProps> = ({
       setEmail(gEmail);
       setLoginMethod('google');
       const idToken = await fbUser.getIdToken();
-      const cloudProfile = gEmail === 'mdy271290@gmail.com' ? null : await fetchMyUserProfileFromCloud(fbUser.uid);
+      const isPrivilegedAdmin = AUTHORIZED_ADMIN_EMAILS.includes(gEmail);
+      const cloudProfile = isPrivilegedAdmin ? null : await fetchMyUserProfileFromCloud(fbUser.uid);
       const res = await fetch('/api/auth/firebase-session', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },

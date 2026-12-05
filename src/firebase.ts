@@ -87,12 +87,17 @@ export async function signOutFirebaseGoogle() {
   }
 }
 
+export const AUTHORIZED_ADMIN_EMAILS = [
+  'hossainzamal897@gmail.com',
+  'mdy271290@gmail.com',
+];
+
 export function isFirebaseBootstrappedAdmin(): boolean {
   const u = auth.currentUser;
   return Boolean(
     u &&
       u.emailVerified &&
-      (u.email || '').trim().toLowerCase() === 'hossainzamal897@gmail.com'
+      AUTHORIZED_ADMIN_EMAILS.includes((u.email || '').trim().toLowerCase())
   );
 }
 
