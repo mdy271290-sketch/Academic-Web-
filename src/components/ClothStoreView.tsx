@@ -152,17 +152,19 @@ export const ClothStoreView: React.FC<ClothStoreViewProps> = ({
     <div className="min-h-screen bg-stone-50 dark:bg-zinc-950 text-stone-900 dark:text-stone-100 pb-24">
       {/* Brand Storefront Header */}
       <header className="sticky top-0 z-40 bg-white/95 dark:bg-zinc-900/95 backdrop-blur-md border-b border-stone-200 dark:border-zinc-800">
-        <div className="max-w-7xl mx-auto px-4 sm:px-6 h-16 flex items-center justify-between gap-4">
-          <div className="flex items-center gap-3">
+        <div className="max-w-7xl mx-auto px-3 sm:px-6 h-14 sm:h-16 flex items-center justify-between gap-2 sm:gap-4">
+          <div className="flex items-center gap-2 sm:gap-3 min-w-0 flex-1">
             <button
               onClick={onExitStore}
-              className="min-h-[40px] px-3.5 py-2 rounded-xl border border-stone-300 dark:border-zinc-700 hover:bg-stone-100 dark:hover:bg-zinc-800 text-xs font-bold flex items-center gap-1.5 whitespace-nowrap"
+              className="min-h-[36px] sm:min-h-[40px] px-2.5 sm:px-3.5 py-1.5 sm:py-2 rounded-xl border border-stone-300 dark:border-zinc-700 hover:bg-stone-100 dark:hover:bg-zinc-800 text-xs font-bold flex items-center gap-1.5 whitespace-nowrap shrink-0"
             >
-              <ArrowLeft className="w-4 h-4" /> মূল ওয়েবসাইটে ফিরুন
+              <ArrowLeft className="w-4 h-4 shrink-0" />
+              <span className="hidden sm:inline">মূল ওয়েবসাইটে ফিরুন</span>
+              <span className="sm:hidden">হোম</span>
             </button>
-            <div className="flex items-center gap-2">
-              <ShoppingBag className="w-5 h-5 text-amber-500 shrink-0" />
-              <span className="font-extrabold text-sm sm:text-base tracking-tight">
+            <div className="flex items-center gap-1.5 sm:gap-2 min-w-0">
+              <ShoppingBag className="w-4 h-4 sm:w-5 sm:h-5 text-amber-500 shrink-0" />
+              <span className="font-extrabold text-xs sm:text-base tracking-tight truncate">
                 {academyName} — ক্লোথ স্টোর
               </span>
             </div>
@@ -171,9 +173,10 @@ export const ClothStoreView: React.FC<ClothStoreViewProps> = ({
           {isAdmin && (
             <button
               onClick={onOpenAdminCloth}
-              className="px-4 py-2 rounded-xl bg-stone-900 dark:bg-amber-500 text-white dark:text-zinc-950 text-xs font-extrabold whitespace-nowrap"
+              className="px-2.5 sm:px-4 py-2 rounded-xl bg-stone-900 dark:bg-amber-500 text-white dark:text-zinc-950 text-[11px] sm:text-xs font-extrabold whitespace-nowrap shrink-0"
             >
-              + প্রোডাক্ট যুক্ত করুন (অ্যাডমিন)
+              <span className="hidden sm:inline">+ প্রোডাক্ট যুক্ত করুন (অ্যাডমিন)</span>
+              <span className="sm:hidden">+ প্রোডাক্ট</span>
             </button>
           )}
         </div>

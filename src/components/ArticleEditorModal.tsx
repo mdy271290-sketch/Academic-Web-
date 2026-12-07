@@ -1,6 +1,7 @@
 import React, { useState } from 'react';
 import { X, Upload, Wand2, Hash, FileText, Sparkles, Image as ImageIcon, Link2 } from 'lucide-react';
-import { generateArticleThumbnailDataUrl, readFileAsDataUrl, isSafeUrl } from '../utils/coverGenerator';
+import { compressImageFileToDataUrl, generateArticleThumbnailDataUrl, isSafeUrl } from '../utils/coverGenerator';
+import { syncPostDirectToCloud } from '../utils/cloudSync';
 
 interface ArticleEditorModalProps {
   open: boolean;
@@ -90,7 +91,7 @@ export const ArticleEditorModal: React.FC<ArticleEditorModalProps> = ({
       onNotify('থাম্বনেলের সাইজ ৫ মেগাবাইটের কম হতে হবে।');
       return;
     }
-    const dataUrl = await readFileAsDataUrl(file);
+    const dataUrl = await compressImageFileToDataUrl(file);
     setThumbnail(dataUrl);
     onNotify('গ্যালারি থেকে থাম্বনেল আপলোড হয়েছে!');
   };
@@ -149,18 +150,21 @@ export const ArticleEditorModal: React.FC<ArticleEditorModalProps> = ({
       });
 
       const data = await res.json();
-      if (!data.success) {
+      if (!res.ok || !data.success) {
         onNotify(data.message || 'লেখা প্রকাশ করা সম্ভব হয়নি।');
         return;
       }
+      if (data.post) {
+        await syncPostDirectToCloud(data.post);
+      }
 
-      onNotify(type === 'Blog' ? 'ব্লগটি সফলভাবে প্রকাশিত হয়েছে!' : 'আর্টিকেলটি সফলভাবে প্রকাশিত হয়েছে!');
+      onNotify(type === 'Blog' ? 'ব্লগটি স্থায়ীভাবে প্রকাশিত হয়েছে!' : 'আর্টিকেলটি স্থায়ীভাবে প্রকাশিত হয়েছে!');
       setTitle('');
       setSummary('');
       setContent('');
       setThumbnail('');
       setImportUrl('');
-      onSuccess();
+      await onSuccess();
       onClose();
     } catch {
       onNotify('সার্ভারের সাথে সংযোগ স্থাপন করা যায়নি।');

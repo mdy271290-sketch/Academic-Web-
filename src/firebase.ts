@@ -1,11 +1,26 @@
 import { initializeApp } from 'firebase/app';
-import { getAuth, GoogleAuthProvider, signInWithPopup, signOut } from 'firebase/auth';
-import { getFirestore, doc, getDocFromServer } from 'firebase/firestore';
+import {
+  getAuth,
+  GoogleAuthProvider,
+  signInWithPopup,
+  signOut,
+  setPersistence,
+  browserLocalPersistence,
+} from 'firebase/auth';
+import { initializeFirestore, doc, getDocFromServer } from 'firebase/firestore';
+import { getStorage, ref, uploadBytesResumable, getDownloadURL } from 'firebase/storage';
 import firebaseConfig from '../firebase-applet-config.json';
 
 const app = initializeApp(firebaseConfig);
-export const db = getFirestore(app, firebaseConfig.firestoreDatabaseId);
+export const db = initializeFirestore(
+  app,
+  { experimentalAutoDetectLongPolling: true },
+  firebaseConfig.firestoreDatabaseId
+);
 export const auth = getAuth(app);
+setPersistence(auth, browserLocalPersistence).catch(() => undefined);
+
+export const storage = getStorage(app);
 export const googleProvider = new GoogleAuthProvider();
 googleProvider.setCustomParameters({ prompt: 'select_account' });
 
@@ -63,18 +78,15 @@ export function handleFirestoreError(
 
 export async function testConnection(): Promise<boolean> {
   try {
-    await getDocFromServer(doc(db, 'test', 'connection'));
+    await getDocFromServer(doc(db, 'academy_settings', 'main'));
     return true;
-  } catch (error) {
-    if (error instanceof Error && error.message.includes('the client is offline')) {
-      console.error('Please check your Firebase configuration.');
-      return false;
-    }
-    return true;
+  } catch {
+    return false;
   }
 }
 
 export async function signInWithFirebaseGoogle() {
+  await setPersistence(auth, browserLocalPersistence).catch(() => undefined);
   const result = await signInWithPopup(auth, googleProvider);
   return result.user;
 }
@@ -85,6 +97,42 @@ export async function signOutFirebaseGoogle() {
   } catch {
     // ignore signOut errors
   }
+}
+
+export async function uploadFileToCloudStorage(
+  file: File,
+  folderPath: string,
+  onProgress?: (percent: number) => void
+): Promise<string> {
+  const safeFolder = folderPath.replace(/[^a-zA-Z0-9/_-]/g, '').replace(/^\/+|\/+$/g, '') || 'uploads';
+  const cleanName = (file.name || 'file')
+    .toLowerCase()
+    .replace(/[^a-z0-9._-]/g, '-')
+    .slice(-80);
+  const storageRef = ref(storage, `${safeFolder}/${Date.now()}-${Math.random().toString(36).slice(2, 7)}-${cleanName}`);
+
+  return new Promise<string>((resolve, reject) => {
+    const task = uploadBytesResumable(storageRef, file, {
+      contentType: file.type || 'application/octet-stream',
+    });
+    task.on(
+      'state_changed',
+      (snap) => {
+        if (onProgress && snap.totalBytes > 0) {
+          onProgress(Math.round((snap.bytesTransferred / snap.totalBytes) * 100));
+        }
+      },
+      (error) => reject(error),
+      async () => {
+        try {
+          const url = await getDownloadURL(task.snapshot.ref);
+          resolve(url);
+        } catch (err) {
+          reject(err);
+        }
+      }
+    );
+  });
 }
 
 export const AUTHORIZED_ADMIN_EMAILS = [
@@ -100,5 +148,3 @@ export function isFirebaseBootstrappedAdmin(): boolean {
       AUTHORIZED_ADMIN_EMAILS.includes((u.email || '').trim().toLowerCase())
   );
 }
-
-testConnection();

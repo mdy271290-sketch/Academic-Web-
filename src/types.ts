@@ -111,7 +111,28 @@ export interface VideoClass {
   subject: string;
   instructor: string;
   description?: string;
+  duration?: string;
+  playlistId?: string;
+  playlistTitle?: string;
+  playlistOrder?: number;
   createdAt?: string;
+}
+
+export interface YoutubePlaylistRecord {
+  id: string;
+  playlistId: string;
+  title: string;
+  channelTitle?: string;
+  thumbnail?: string;
+  youtubeUrl: string;
+  targetSection: 'video-classes' | 'entertainment';
+  categoryId?: string;
+  subject?: string;
+  instructor?: string;
+  totalCount: number;
+  importedCount: number;
+  lastUpdatedAt: string;
+  createdAt: string;
 }
 
 export interface ClothProduct {
@@ -449,6 +470,9 @@ export interface EntertainmentVideo {
   recommendedStatus: boolean;
   seriesId?: string;
   episodeNumber?: number;
+  playlistId?: string;
+  playlistTitle?: string;
+  playlistOrder?: number;
   views: number;
   createdAt: string;
   updatedAt: string;
@@ -543,6 +567,7 @@ export interface PublicState {
   entertainmentSeries?: EntertainmentSeries[];
   entertainmentEpisodes?: EntertainmentEpisode[];
   entertainmentFeaturedContent?: EntertainmentFeaturedContent;
+  youtubePlaylists?: YoutubePlaylistRecord[];
   stats: {
     totalStudents: number;
     totalTeachers: number;

@@ -4,6 +4,8 @@ import {
   doc,
   getDoc,
   getDocs,
+  limit,
+  onSnapshot,
   query,
   serverTimestamp,
   setDoc,
@@ -11,6 +13,12 @@ import {
   where,
 } from 'firebase/firestore';
 import { auth, db, handleFirestoreError, isFirebaseBootstrappedAdmin, OperationType } from '../firebase';
+import {
+  getPendingCloudDeletes,
+  recordPendingCloudDelete,
+  removePendingCloudDeletes,
+  PendingCloudDeleteRef,
+} from './localVault';
 
 function safeId(raw: unknown, fallbackPrefix = 'item'): string {
   const s = String(raw || '')
@@ -54,6 +62,15 @@ function fromTimestamp(val: unknown): string {
   return new Date().toISOString();
 }
 
+const DEFAULT_HERO_COVER = '/assets/aistudio/________________e6daf52f.png';
+const LEGACY_HERO_COVER = '/assets/aistudio/file_00000000e1fc8211bd15289d39549a91_e70c6c8b.png';
+
+function normalizeHeroCover(val: unknown): string {
+  const cleaned = clampMedia(val);
+  if (!cleaned || cleaned === LEGACY_HERO_COVER) return DEFAULT_HERO_COVER;
+  return cleaned;
+}
+
 function buildPublicProfilePayload(
   u: any,
   ownerUid: string,
@@ -90,7 +107,7 @@ function buildPublicProfilePayload(
     showAvatarPublicly: Boolean(u.privacy ? u.privacy.showAvatarPublicly !== false : u.showAvatarPublicly !== false),
     showInstitution: Boolean(showInst),
     showAchievements: Boolean(showAch),
-    createdAt: prevCreated || (u.createdAt ? toTimestamp(u.createdAt) : serverTimestamp()),
+    createdAt: prevCreated || serverTimestamp(),
     updatedAt: serverTimestamp(),
   };
 }
@@ -136,14 +153,36 @@ function buildUserProfilePayload(
     showAvatarPublicly: Boolean(u.privacy ? u.privacy.showAvatarPublicly !== false : u.showAvatarPublicly !== false),
     showInstitution: Boolean(u.privacy ? u.privacy.showInstitution !== false : u.showInstitution !== false),
     showAchievements: Boolean(u.privacy ? u.privacy.showAchievements !== false : u.showAchievements !== false),
-    createdAt: prevCreated || (u.createdAt ? toTimestamp(u.createdAt) : serverTimestamp()),
+    createdAt: prevCreated || serverTimestamp(),
     updatedAt: serverTimestamp(),
   };
 }
 
+export async function flushPendingCloudDeletes(): Promise<void> {
+  if (!isFirebaseBootstrappedAdmin()) return;
+  const pending = await getPendingCloudDeletes();
+  if (pending.length === 0) return;
+  const cleared: PendingCloudDeleteRef[] = [];
+  for (const item of pending) {
+    try {
+      await deleteDoc(doc(db, item.collection, safeId(item.id)));
+      cleared.push(item);
+    } catch {
+      // keep pending if temporarily failed
+    }
+  }
+  if (cleared.length > 0) {
+    await removePendingCloudDeletes(cleared);
+  }
+}
+
 export async function deleteCloudItem(collectionName: string, id: string): Promise<void> {
-  if (!isFirebaseBootstrappedAdmin() || !id) return;
+  if (!id) return;
   const docId = safeId(id);
+  if (!isFirebaseBootstrappedAdmin()) {
+    await recordPendingCloudDelete(collectionName, docId);
+    return;
+  }
   const path = `${collectionName}/${docId}`;
   try {
     await deleteDoc(doc(db, collectionName, docId));
@@ -151,7 +190,8 @@ export async function deleteCloudItem(collectionName: string, id: string): Promi
       await deleteDoc(doc(db, 'public_profiles', docId)).catch(() => undefined);
     }
   } catch (err) {
-    handleFirestoreError(err, OperationType.DELETE, path);
+    await recordPendingCloudDelete(collectionName, docId);
+    console.warn(`Cloud delete deferred for ${path}:`, err);
   }
 }
 
@@ -159,6 +199,11 @@ export async function syncSingleReaderBookToCloud(b: any): Promise<void> {
   if (!isFirebaseBootstrappedAdmin() || !b || !b.id) return;
   const docId = safeId(b.id, 'rb');
   try {
+    const existingSnap = await getDoc(doc(db, 'reader_books', docId));
+    const prevCreated =
+      existingSnap.exists() && existingSnap.data()?.createdAt instanceof Timestamp
+        ? existingSnap.data().createdAt
+        : undefined;
     await setDoc(doc(db, 'reader_books', docId), {
       id: docId,
       title: clampStr(b.title || 'Book', 240),
@@ -173,11 +218,97 @@ export async function syncSingleReaderBookToCloud(b: any): Promise<void> {
       downloads: Math.max(0, Number(b.downloads) || 0),
       addedBy: clampStr(b.addedBy || 'Admin', 160),
       status: b.status === 'Hidden' ? 'Hidden' : 'Published',
-      createdAt: b.createdAt ? toTimestamp(b.createdAt) : serverTimestamp(),
+      createdAt: prevCreated || serverTimestamp(),
       updatedAt: serverTimestamp(),
     });
   } catch (err) {
-    handleFirestoreError(err, OperationType.WRITE, `reader_books/${docId}`);
+    console.warn(`Reader book cloud sync warning at reader_books/${docId}:`, err);
+  }
+}
+
+export async function syncPostDirectToCloud(p: any): Promise<boolean> {
+  const fbUser = auth.currentUser;
+  if (!fbUser || !fbUser.emailVerified || !p || !p.id) return false;
+  const docId = safeId(p.id, 'post');
+  const isAdmin = isFirebaseBootstrappedAdmin();
+  try {
+    const existingSnap = await getDoc(doc(db, 'posts', docId));
+    const prevData = existingSnap.exists() ? existingSnap.data() : null;
+    const prevCreated = prevData?.createdAt instanceof Timestamp ? prevData.createdAt : undefined;
+    const ownerUid = prevData?.ownerUid ? safeId(prevData.ownerUid) : safeId(fbUser.uid);
+
+    if (existingSnap.exists() && !isAdmin && ownerUid !== fbUser.uid) return false;
+
+    await setDoc(doc(db, 'posts', docId), {
+      id: docId,
+      title: clampStr(p.title || 'Article', 240),
+      type: p.type === 'Blog' ? 'Blog' : 'Article',
+      category: clampStr(p.category || 'সাধারণ', 100),
+      content: clampStr(p.content || ' ', 60000),
+      summary: clampStr(p.summary || '', 1500),
+      thumbnail: clampMedia(p.thumbnail),
+      tags: clampStrArray(p.tags, 12, 60),
+      author: clampStr(p.author || fbUser.displayName || 'Author', 160),
+      authorId: clampStr(p.authorId || '', 128),
+      ownerUid,
+      authorRole: clampStr(p.authorRole || (isAdmin ? 'Admin' : 'Student'), 40),
+      authorAvatar: clampMedia(p.authorAvatar, 100_000),
+      date: clampStr(p.date || new Date().toISOString().split('T')[0], 40),
+      status: isAdmin && p.status === 'Hidden' ? 'Hidden' : 'Published',
+      reads: Math.max(0, Number(p.reads) || 0),
+      createdAt: prevCreated || serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+    return true;
+  } catch (err) {
+    console.warn(`Post cloud sync warning at posts/${docId}:`, err);
+    return false;
+  }
+}
+
+export async function syncSkillSubmissionDirectToCloud(sub: any): Promise<boolean> {
+  const fbUser = auth.currentUser;
+  if (!fbUser || !fbUser.emailVerified || !sub || !sub.id) return false;
+  const docId = safeId(sub.id, 'sk');
+  const isAdmin = isFirebaseBootstrappedAdmin();
+  try {
+    const existingSnap = await getDoc(doc(db, 'skill_submissions', docId));
+    const prevData = existingSnap.exists() ? existingSnap.data() : null;
+    const prevCreated = prevData?.createdAt instanceof Timestamp ? prevData.createdAt : undefined;
+    const ownerUid = prevData?.ownerUid ? safeId(prevData.ownerUid) : safeId(fbUser.uid);
+
+    if (existingSnap.exists() && !isAdmin && ownerUid !== fbUser.uid) return false;
+
+    const status = isAdmin
+      ? (['Pending', 'Approved', 'Rejected', 'Draft', 'Archived'].includes(sub.moderationStatus) ? sub.moderationStatus : 'Approved')
+      : (sub.moderationStatus === 'Draft' || sub.moderationStatus === 'Archived' ? sub.moderationStatus : 'Pending');
+
+    await setDoc(doc(db, 'skill_submissions', docId), {
+      id: docId,
+      ownerUid,
+      ownerId: safeId(sub.ownerId || 'user'),
+      ownerName: clampStr(sub.ownerName || fbUser.displayName || 'Student', 160),
+      ownerAvatar: clampMedia(sub.ownerAvatar, 100_000),
+      ownerClass: clampStr(sub.ownerClass || '', 80),
+      ownerInstitution: clampStr(sub.ownerInstitution || '', 180),
+      title: clampStr(sub.title || 'Skill Work', 240),
+      workType: clampStr(sub.workType || 'প্রজেক্ট', 80),
+      categoryGroupId: clampStr(sub.categoryGroupId || '', 80),
+      categoryName: clampStr(sub.categoryName || '', 140),
+      specificSkill: clampStr(sub.specificSkill || '', 160),
+      description: clampStr(sub.description || '', 10000),
+      coverImage: clampMedia(sub.coverImage),
+      moderationStatus: status,
+      moderationNote: isAdmin ? clampStr(sub.moderationNote || '', 500) : clampStr(prevData?.moderationNote || '', 500),
+      featured: isAdmin ? Boolean(sub.featured) : Boolean(prevData?.featured),
+      views: Math.max(0, Number(sub.views) || 0),
+      createdAt: prevCreated || serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+    return true;
+  } catch (err) {
+    console.warn(`Skill submission cloud sync warning at skill_submissions/${docId}:`, err);
+    return false;
   }
 }
 
@@ -267,6 +398,14 @@ export async function syncOrderDirectToCloud(payment: any): Promise<boolean> {
     const prevCreated = existingSnap.exists() && existingSnap.data()?.createdAt instanceof Timestamp
       ? existingSnap.data().createdAt
       : undefined;
+    const orderAmount = Math.max(0, Number(payment.amount) || 0);
+    const orderItemType = ['course', 'book', 'batch', 'cloth'].includes(payment.itemType) ? payment.itemType : 'course';
+    const orderStatus = isFirebaseBootstrappedAdmin() && ['Pending Verification', 'Verified', 'Rejected'].includes(payment.status)
+      ? payment.status
+      : orderAmount === 0 && ['course', 'book', 'batch'].includes(orderItemType) && payment.status === 'Verified'
+      ? 'Verified'
+      : 'Pending Verification';
+
     await setDoc(doc(db, 'customer_orders', docId), {
       id: docId,
       ownerUid: safeId(fbUser.uid),
@@ -274,17 +413,15 @@ export async function syncOrderDirectToCloud(payment: any): Promise<boolean> {
       userName: clampStr(payment.userName || fbUser.displayName || 'Customer', 160),
       userPhone: clampStr(payment.userPhone || payment.phone || '', 40),
       itemId: clampStr(payment.itemId || 'item', 128),
-      itemType: ['course', 'book', 'batch', 'cloth'].includes(payment.itemType) ? payment.itemType : 'course',
+      itemType: orderItemType,
       itemTitle: clampStr(payment.itemTitle || 'Order', 240),
-      amount: Math.max(0, Number(payment.amount) || 0),
+      amount: orderAmount,
       method: clampStr(payment.method || 'bKash', 40),
       trxId: clampStr(payment.trxId || '', 100),
       size: clampStr(payment.size || '', 40),
       deliveryAddress: clampStr(payment.deliveryAddress || '', 500),
       date: clampStr(payment.date || new Date().toISOString().split('T')[0], 40),
-      status: isFirebaseBootstrappedAdmin() && ['Pending Verification', 'Verified', 'Rejected'].includes(payment.status)
-        ? payment.status
-        : 'Pending Verification',
+      status: orderStatus,
       createdAt: prevCreated || serverTimestamp(),
       updatedAt: serverTimestamp(),
     });
@@ -295,8 +432,7 @@ export async function syncOrderDirectToCloud(payment: any): Promise<boolean> {
 }
 
 export async function syncAdminOverviewToCloud(
-  overview: any,
-  options?: { pruneOrphans?: boolean }
+  overview: any
 ): Promise<{ syncedCount: number; failedCount: number }> {
   if (!isFirebaseBootstrappedAdmin() || !overview) {
     return { syncedCount: 0, failedCount: 0 };
@@ -304,7 +440,6 @@ export async function syncAdminOverviewToCloud(
 
   let syncedCount = 0;
   let failedCount = 0;
-  const pruneOrphans = options?.pruneOrphans === true;
 
   // Helper to sync a collection cleanly (isolates per-doc failures so one bad item never halts remaining collections)
   const syncCollection = async <T extends { id: string }>(
@@ -352,7 +487,7 @@ export async function syncAdminOverviewToCloud(
         name: clampStr(s.name || 'Excellence Teaching Home', 160),
         tagline: clampStr(s.tagline || '', 240),
         logo: clampMedia(s.logo),
-        heroCover: clampMedia(s.heroCover),
+        heroCover: normalizeHeroCover(s.heroCover),
         hotline: clampStr(s.hotline || '', 60),
         supportEmail: clampStr(s.supportEmail || '', 160),
         mainAddress: clampStr(s.mainAddress || '', 400),
@@ -445,6 +580,27 @@ export async function syncAdminOverviewToCloud(
     subject: clampStr(v.subject || 'General', 120),
     instructor: clampStr(v.instructor || '', 160),
     description: clampStr(v.description || '', 3000),
+    duration: clampStr(v.duration || '', 40),
+    playlistId: clampStr(v.playlistId || '', 128),
+    playlistTitle: clampStr(v.playlistTitle || '', 240),
+    playlistOrder: Math.max(0, Number(v.playlistOrder) || 0),
+    createdAt: prevCreated || serverTimestamp(),
+    updatedAt: serverTimestamp(),
+  }));
+
+  await syncCollection('youtube_playlists', overview.youtubePlaylists || [], (pl: any, prevCreated) => ({
+    id: safeId(pl.id, 'ytpl'),
+    playlistId: clampStr(pl.playlistId || '', 128),
+    title: clampStr(pl.title || 'YouTube Playlist', 240),
+    channelTitle: clampStr(pl.channelTitle || '', 160),
+    thumbnail: clampMedia(pl.thumbnail),
+    youtubeUrl: clampStr(pl.youtubeUrl || 'https://www.youtube.com', 500),
+    targetSection: pl.targetSection === 'entertainment' ? 'entertainment' : 'video-classes',
+    categoryId: clampStr(pl.categoryId || '', 128),
+    subject: clampStr(pl.subject || '', 120),
+    instructor: clampStr(pl.instructor || '', 160),
+    totalCount: Math.max(0, Number(pl.totalCount) || 0),
+    importedCount: Math.max(0, Number(pl.importedCount) || 0),
     createdAt: prevCreated || serverTimestamp(),
     updatedAt: serverTimestamp(),
   }));
@@ -603,6 +759,9 @@ export async function syncAdminOverviewToCloud(
     featuredStatus: Boolean(v.featuredStatus),
     trendingStatus: Boolean(v.trendingStatus),
     recommendedStatus: Boolean(v.recommendedStatus),
+    playlistId: clampStr(v.playlistId || '', 128),
+    playlistTitle: clampStr(v.playlistTitle || '', 240),
+    playlistOrder: Math.max(0, Number(v.playlistOrder) || 0),
     views: Math.max(0, Number(v.views) || 0),
     createdAt: prevCreated || serverTimestamp(),
     updatedAt: serverTimestamp(),
@@ -796,7 +955,12 @@ export async function fetchPublicCatalogFromCloud(): Promise<Record<string, any>
     let settingsData: any = null;
     try {
       const sSnap = await getDoc(doc(db, 'academy_settings', 'main'));
-      if (sSnap.exists()) settingsData = sSnap.data();
+      if (sSnap.exists()) {
+        settingsData = sSnap.data();
+        if (settingsData && (!settingsData.heroCover || settingsData.heroCover === LEGACY_HERO_COVER)) {
+          settingsData.heroCover = DEFAULT_HERO_COVER;
+        }
+      }
     } catch {
       settingsData = null;
     }
@@ -806,6 +970,7 @@ export async function fetchPublicCatalogFromCloud(): Promise<Record<string, any>
       academicBooks,
       readerBooks,
       videoClasses,
+      youtubePlaylists,
       clothProducts,
       resources,
       offlineBranches,
@@ -824,6 +989,7 @@ export async function fetchPublicCatalogFromCloud(): Promise<Record<string, any>
       safeReadList('academic_books', 'status', 'Published'),
       safeReadList('reader_books', 'status', 'Published'),
       safeReadList('video_classes'),
+      safeReadList('youtube_playlists'),
       safeReadList('cloth_products'),
       safeReadList('resources'),
       safeReadList('offline_branches'),
@@ -879,6 +1045,7 @@ export async function fetchPublicCatalogFromCloud(): Promise<Record<string, any>
       academicBooks,
       readerBooks,
       videoClasses,
+      youtubePlaylists,
       clothProducts,
       resources,
       offlineBranches,
@@ -901,6 +1068,9 @@ export async function fetchPublicCatalogFromCloud(): Promise<Record<string, any>
 
 export async function pullFullAdminSnapshotFromCloud(): Promise<Record<string, any> | null> {
   if (!isFirebaseBootstrappedAdmin()) return null;
+
+  // Flush any permanent deletions made before Google Admin connected so they never resurrect
+  await flushPendingCloudDeletes();
 
   const readAll = async (colName: string): Promise<any[]> => {
     try {
@@ -933,6 +1103,7 @@ export async function pullFullAdminSnapshotFromCloud(): Promise<Record<string, a
     academicBooks,
     readerBooks,
     videoClasses,
+    youtubePlaylists,
     clothProducts,
     resources,
     offlineBranches,
@@ -955,6 +1126,7 @@ export async function pullFullAdminSnapshotFromCloud(): Promise<Record<string, a
     readAll('academic_books'),
     readAll('reader_books'),
     readAll('video_classes'),
+    readAll('youtube_playlists'),
     readAll('cloth_products'),
     readAll('resources'),
     readAll('offline_branches'),
@@ -1002,7 +1174,7 @@ export async function pullFullAdminSnapshotFromCloud(): Promise<Record<string, a
         name: settingsDoc.name || 'Excellence Teaching Home',
         tagline: settingsDoc.tagline || '',
         logo: settingsDoc.logo || '',
-        heroCover: settingsDoc.heroCover || '',
+        heroCover: normalizeHeroCover(settingsDoc.heroCover),
         hotline: settingsDoc.hotline || '',
         supportEmail: settingsDoc.supportEmail || '',
         mainAddress: settingsDoc.mainAddress || '',
@@ -1035,6 +1207,7 @@ export async function pullFullAdminSnapshotFromCloud(): Promise<Record<string, a
     academicBooks,
     readerBooks,
     videoClasses,
+    youtubePlaylists,
     clothProducts,
     resources,
     offlineBranches,
@@ -1051,5 +1224,520 @@ export async function pullFullAdminSnapshotFromCloud(): Promise<Record<string, a
     publicProfiles,
     payments,
     customerInquiries,
+  };
+}
+
+export interface CloudSyncItemResult {
+  ok: boolean;
+  synced: boolean;
+  error?: string;
+}
+
+async function upsertCloudDoc(
+  colName: string,
+  docId: string,
+  buildPayload: (prevCreated?: Timestamp) => Record<string, unknown>,
+  preserveCreatedAt = true
+): Promise<CloudSyncItemResult> {
+  if (!isFirebaseBootstrappedAdmin()) {
+    return { ok: true, synced: false };
+  }
+  const path = `${colName}/${docId}`;
+  try {
+    let prevCreated: Timestamp | undefined;
+    if (preserveCreatedAt) {
+      const existingSnap = await getDoc(doc(db, colName, docId));
+      if (existingSnap.exists() && existingSnap.data()?.createdAt instanceof Timestamp) {
+        prevCreated = existingSnap.data().createdAt;
+      }
+    }
+    await setDoc(doc(db, colName, docId), buildPayload(prevCreated));
+    return { ok: true, synced: true };
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    console.warn(`Cloud sync failed at ${path}:`, msg);
+    return { ok: false, synced: false, error: msg };
+  }
+}
+
+export async function syncEntertainmentVideoToCloud(v: any): Promise<CloudSyncItemResult> {
+  if (!v || !v.id) return { ok: false, synced: false, error: 'Invalid video item' };
+  const docId = safeId(v.id, 'ev');
+  return upsertCloudDoc('entertainment_videos', docId, (prevCreated) => ({
+    id: docId,
+    title: clampStr(v.title || 'Video', 240),
+    description: clampStr(v.description || '', 6000),
+    thumbnailUrl: clampMedia(v.thumbnailUrl),
+    videoSource: v.videoSource === 'upload' ? 'upload' : 'youtube',
+    youtubeVideoId: clampStr(v.youtubeVideoId || '', 40),
+    youtubeUrl: clampStr(v.youtubeUrl || '', 500),
+    storageUrl: clampStr(v.storageUrl || '', 500),
+    categoryId: clampStr(v.categoryId || '', 128),
+    categoryName: clampStr(v.categoryName || '', 120),
+    subTopic: clampStr(v.subTopic || '', 160),
+    duration: clampStr(v.duration || '10:00', 40),
+    language: clampStr(v.language || 'বাংলা', 60),
+    releaseDate: clampStr(v.releaseDate || '', 40),
+    publishStatus: v.publishStatus === 'Draft' ? 'Draft' : 'Published',
+    featuredStatus: Boolean(v.featuredStatus),
+    trendingStatus: Boolean(v.trendingStatus),
+    recommendedStatus: Boolean(v.recommendedStatus),
+    playlistId: clampStr(v.playlistId || '', 128),
+    playlistTitle: clampStr(v.playlistTitle || '', 240),
+    playlistOrder: Math.max(0, Number(v.playlistOrder) || 0),
+    views: Math.max(0, Number(v.views) || 0),
+    createdAt: prevCreated || serverTimestamp(),
+    updatedAt: serverTimestamp(),
+  }));
+}
+
+export async function syncEntertainmentSeriesToCloud(s: any): Promise<CloudSyncItemResult> {
+  if (!s || !s.id) return { ok: false, synced: false, error: 'Invalid series item' };
+  const docId = safeId(s.id, 'es');
+  return upsertCloudDoc('entertainment_series', docId, (prevCreated) => ({
+    id: docId,
+    title: clampStr(s.title || 'Series', 240),
+    description: clampStr(s.description || '', 6000),
+    coverImage: clampMedia(s.coverImage),
+    categoryId: clampStr(s.categoryId || '', 128),
+    categoryName: clampStr(s.categoryName || '', 120),
+    subTopic: clampStr(s.subTopic || '', 160),
+    language: clampStr(s.language || 'বাংলা', 60),
+    publishStatus: s.publishStatus === 'Draft' ? 'Draft' : 'Published',
+    featuredStatus: Boolean(s.featuredStatus),
+    trendingStatus: Boolean(s.trendingStatus),
+    createdAt: prevCreated || serverTimestamp(),
+    updatedAt: serverTimestamp(),
+  }));
+}
+
+export async function syncEntertainmentEpisodeToCloud(ep: any, parentSeries?: any): Promise<CloudSyncItemResult> {
+  if (!ep || !ep.id || !ep.seriesId) return { ok: false, synced: false, error: 'Invalid episode item' };
+  if (parentSeries && isFirebaseBootstrappedAdmin()) {
+    await syncEntertainmentSeriesToCloud(parentSeries);
+  }
+  const docId = safeId(ep.id, 'ep');
+  return upsertCloudDoc('entertainment_episodes', docId, (prevCreated) => ({
+    id: docId,
+    seriesId: safeId(ep.seriesId, 'es'),
+    episodeNumber: Math.max(1, Number(ep.episodeNumber) || 1),
+    title: clampStr(ep.title || 'Episode', 240),
+    description: clampStr(ep.description || '', 4000),
+    thumbnailUrl: clampMedia(ep.thumbnailUrl),
+    videoSource: ep.videoSource === 'upload' ? 'upload' : 'youtube',
+    youtubeVideoId: clampStr(ep.youtubeVideoId || '', 40),
+    youtubeUrl: clampStr(ep.youtubeUrl || '', 500),
+    storageUrl: clampStr(ep.storageUrl || '', 500),
+    duration: clampStr(ep.duration || '10:00', 40),
+    publishStatus: ep.publishStatus === 'Draft' ? 'Draft' : 'Published',
+    views: Math.max(0, Number(ep.views) || 0),
+    createdAt: prevCreated || serverTimestamp(),
+    updatedAt: serverTimestamp(),
+  }));
+}
+
+export async function syncVideoClassToCloud(v: any): Promise<CloudSyncItemResult> {
+  if (!v || !v.id) return { ok: false, synced: false, error: 'Invalid video class item' };
+  const docId = safeId(v.id, 'vc');
+  return upsertCloudDoc('video_classes', docId, (prevCreated) => ({
+    id: docId,
+    title: clampStr(v.title || 'Video Class', 240),
+    youtubeUrl: clampStr(v.youtubeUrl || 'https://youtube.com', 500),
+    videoId: clampStr(v.videoId || 'video', 40),
+    thumbnail: clampMedia(v.thumbnail),
+    subject: clampStr(v.subject || 'General', 120),
+    instructor: clampStr(v.instructor || '', 160),
+    description: clampStr(v.description || '', 3000),
+    duration: clampStr(v.duration || '', 40),
+    playlistId: clampStr(v.playlistId || '', 128),
+    playlistTitle: clampStr(v.playlistTitle || '', 240),
+    playlistOrder: Math.max(0, Number(v.playlistOrder) || 0),
+    createdAt: prevCreated || serverTimestamp(),
+    updatedAt: serverTimestamp(),
+  }));
+}
+
+export async function syncYoutubePlaylistRecordToCloud(pl: any): Promise<CloudSyncItemResult> {
+  if (!pl || !pl.id) return { ok: false, synced: false, error: 'Invalid playlist record' };
+  const docId = safeId(pl.id, 'ytpl');
+  return upsertCloudDoc('youtube_playlists', docId, (prevCreated) => ({
+    id: docId,
+    playlistId: clampStr(pl.playlistId || '', 128),
+    title: clampStr(pl.title || 'YouTube Playlist', 240),
+    channelTitle: clampStr(pl.channelTitle || '', 160),
+    thumbnail: clampMedia(pl.thumbnail),
+    youtubeUrl: clampStr(pl.youtubeUrl || 'https://www.youtube.com', 500),
+    targetSection: pl.targetSection === 'entertainment' ? 'entertainment' : 'video-classes',
+    categoryId: clampStr(pl.categoryId || '', 128),
+    subject: clampStr(pl.subject || '', 120),
+    instructor: clampStr(pl.instructor || '', 160),
+    totalCount: Math.max(0, Number(pl.totalCount) || 0),
+    importedCount: Math.max(0, Number(pl.importedCount) || 0),
+    createdAt: prevCreated || serverTimestamp(),
+    updatedAt: serverTimestamp(),
+  }));
+}
+
+export async function syncYoutubePlaylistBatchToCloud(
+  targetSection: 'video-classes' | 'entertainment',
+  addedVideos: any[],
+  playlistRecord?: any
+): Promise<{ syncedCount: number; failedCount: number; synced: boolean }> {
+  if (!isFirebaseBootstrappedAdmin()) {
+    return { syncedCount: 0, failedCount: 0, synced: false };
+  }
+  let syncedCount = 0;
+  let failedCount = 0;
+
+  if (playlistRecord) {
+    const plRes = await syncYoutubePlaylistRecordToCloud(playlistRecord);
+    if (plRes.ok && plRes.synced) syncedCount++;
+    else if (!plRes.ok) failedCount++;
+  }
+
+  for (const item of addedVideos || []) {
+    const res =
+      targetSection === 'entertainment'
+        ? await syncEntertainmentVideoToCloud(item)
+        : await syncVideoClassToCloud(item);
+    if (res.ok && res.synced) syncedCount++;
+    else if (!res.ok) failedCount++;
+  }
+  return { syncedCount, failedCount, synced: true };
+}
+
+export async function syncCourseToCloud(c: any): Promise<CloudSyncItemResult> {
+  if (!c || !c.id) return { ok: false, synced: false, error: 'Invalid course' };
+  const docId = safeId(c.id, 'c');
+  return upsertCloudDoc('courses', docId, (prevCreated) => ({
+    id: docId,
+    title: clampStr(c.title || 'Untitled Course', 240),
+    category: clampStr(c.category || 'HSC', 80),
+    instructor: clampStr(c.instructor || '', 160),
+    instructorId: clampStr(c.instructorId || '', 128),
+    thumbnail: clampMedia(c.thumbnail),
+    price: Math.max(0, Number(c.price) || 0),
+    originalPrice: Math.max(0, Number(c.originalPrice) || 0),
+    lessonsCount: Math.max(0, Number(c.lessonsCount) || 0),
+    duration: clampStr(c.duration || '', 80),
+    description: clampStr(c.description || '', 5000),
+    status: ['Published', 'Pending Approval', 'Rejected'].includes(c.status) ? c.status : 'Published',
+    createdAt: prevCreated || serverTimestamp(),
+    updatedAt: serverTimestamp(),
+  }));
+}
+
+export async function syncAcademicBookToCloud(b: any): Promise<CloudSyncItemResult> {
+  if (!b || !b.id) return { ok: false, synced: false, error: 'Invalid academic book' };
+  const docId = safeId(b.id, 'ab');
+  return upsertCloudDoc('academic_books', docId, (prevCreated) => ({
+    id: docId,
+    title: clampStr(b.title || 'Book', 240),
+    author: clampStr(b.author || 'Author', 160),
+    publisher: clampStr(b.publisher || '', 160),
+    subject: clampStr(b.subject || '', 120),
+    class: clampStr(b.class || 'HSC', 80),
+    sector: clampStr(b.sector || 'একাডেমিক বই', 80),
+    price: Math.max(0, Number(b.price) || 0),
+    isFree: Boolean(b.isFree || Number(b.price || 0) === 0),
+    cover: clampMedia(b.cover),
+    pdfData: clampMedia(b.pdfData),
+    description: clampStr(b.description || '', 5000),
+    status: ['Published', 'Pending Approval', 'Rejected'].includes(b.status) ? b.status : 'Published',
+    createdAt: prevCreated || serverTimestamp(),
+    updatedAt: serverTimestamp(),
+  }));
+}
+
+export async function syncClothProductToCloud(p: any): Promise<CloudSyncItemResult> {
+  if (!p || !p.id) return { ok: false, synced: false, error: 'Invalid cloth product' };
+  const docId = safeId(p.id, 'cloth');
+  return upsertCloudDoc('cloth_products', docId, (prevCreated) => ({
+    id: docId,
+    name: clampStr(p.name || 'Apparel', 200),
+    category: clampStr(p.category || 'T-Shirt', 80),
+    price: Math.max(0, Number(p.price) || 0),
+    originalPrice: Math.max(0, Number(p.originalPrice) || Number(p.price) || 0),
+    sizes: clampStrArray(p.sizes, 15, 20),
+    color: clampStr(p.color || 'Black', 80),
+    image: clampMedia(p.image),
+    description: clampStr(p.description || '', 3000),
+    inStock: p.inStock !== false,
+    createdAt: prevCreated || serverTimestamp(),
+    updatedAt: serverTimestamp(),
+  }));
+}
+
+export async function syncResourceToCloud(r: any): Promise<CloudSyncItemResult> {
+  if (!r || !r.id) return { ok: false, synced: false, error: 'Invalid resource' };
+  const docId = safeId(r.id, 'res');
+  return upsertCloudDoc('resources', docId, (prevCreated) => ({
+    id: docId,
+    title: clampStr(r.title || 'Resource', 240),
+    category: clampStr(r.category || 'Class Notes', 80),
+    class: clampStr(r.class || 'HSC', 80),
+    size: clampStr(r.size || 'PDF', 40),
+    content: clampStr(r.content || '', 40000),
+    fileData: clampMedia(r.fileData),
+    downloads: Math.max(0, Number(r.downloads) || 0),
+    date: clampStr(r.date || new Date().toISOString().split('T')[0], 40),
+    createdAt: prevCreated || serverTimestamp(),
+    updatedAt: serverTimestamp(),
+  }));
+}
+
+export async function syncOfflineBranchToCloud(b: any): Promise<CloudSyncItemResult> {
+  if (!b || !b.id) return { ok: false, synced: false, error: 'Invalid branch' };
+  const docId = safeId(b.id, 'ob');
+  return upsertCloudDoc('offline_branches', docId, (prevCreated) => ({
+    id: docId,
+    name: clampStr(b.name || 'Campus', 160),
+    address: clampStr(b.address || 'Dhaka', 400),
+    phone: clampStr(b.phone || '', 60),
+    rooms: clampStr(b.rooms || '', 240),
+    notice: clampStr(b.notice || '', 500),
+    createdAt: prevCreated || serverTimestamp(),
+    updatedAt: serverTimestamp(),
+  }));
+}
+
+export async function syncOfflineBatchToCloud(b: any): Promise<CloudSyncItemResult> {
+  if (!b || !b.id) return { ok: false, synced: false, error: 'Invalid batch' };
+  const docId = safeId(b.id, 'batch');
+  return upsertCloudDoc('offline_batches', docId, (prevCreated) => ({
+    id: docId,
+    name: clampStr(b.name || 'Batch', 160),
+    branch: clampStr(b.branch || '', 160),
+    room: clampStr(b.room || '', 80),
+    instructor: clampStr(b.instructor || '', 160),
+    schedule: clampStr(b.schedule || '', 160),
+    capacity: Math.max(0, Number(b.capacity) || 40),
+    enrolled: Math.max(0, Number(b.enrolled) || 0),
+    monthlyFee: Math.max(0, Number(b.monthlyFee) || 0),
+    status: clampStr(b.status || 'Active', 40),
+    createdAt: prevCreated || serverTimestamp(),
+    updatedAt: serverTimestamp(),
+  }));
+}
+
+export async function syncExamToCloud(ex: any): Promise<CloudSyncItemResult> {
+  if (!ex || !ex.id) return { ok: false, synced: false, error: 'Invalid exam' };
+  if (!isFirebaseBootstrappedAdmin()) return { ok: true, synced: false };
+  const exId = safeId(ex.id, 'ex');
+  const publicQuestions = Array.isArray(ex.questions)
+    ? ex.questions.slice(0, 100).map((q: any) => ({
+        id: clampStr(q.id || '', 80),
+        question: clampStr(q.question || '', 500),
+        options: Array.isArray(q.options) ? q.options.map((o: any) => clampStr(String(o), 300)).slice(0, 6) : [],
+      }))
+    : [];
+  const answerList = Array.isArray(ex.questions)
+    ? ex.questions.slice(0, 100).map((q: any) => ({
+        id: clampStr(q.id || '', 80),
+        correctIndex: Number(q.correctIndex) || 0,
+      }))
+    : [];
+
+  const mainRes = await upsertCloudDoc('exams', exId, (prevCreated) => ({
+    id: exId,
+    title: clampStr(ex.title || 'Exam', 240),
+    subject: clampStr(ex.subject || 'General', 120),
+    totalMarks: Math.max(0, Number(ex.totalMarks) || 10),
+    durationMinutes: Math.max(1, Number(ex.durationMinutes) || 20),
+    questions: publicQuestions,
+    createdBy: clampStr(ex.createdBy || 'Admin', 160),
+    status: clampStr(ex.status || 'Active', 40),
+    createdAt: prevCreated || serverTimestamp(),
+    updatedAt: serverTimestamp(),
+  }));
+
+  try {
+    await setDoc(doc(db, 'exam_answer_keys', exId), {
+      examId: exId,
+      answers: answerList,
+      updatedAt: serverTimestamp(),
+    });
+  } catch (err) {
+    console.warn(`Answer key cloud sync warning at exam_answer_keys/${exId}:`, err);
+  }
+  return mainRes;
+}
+
+export async function syncNotificationToCloud(n: any): Promise<CloudSyncItemResult> {
+  if (!n || !n.id) return { ok: false, synced: false, error: 'Invalid notification' };
+  const docId = safeId(n.id, 'notif');
+  return upsertCloudDoc('notifications', docId, (prevCreated) => ({
+    id: docId,
+    title: clampStr(n.title || 'Notice', 240),
+    message: clampStr(n.message || '...', 3000),
+    audience: clampStr(n.audience || 'All', 60),
+    date: clampStr(n.date || new Date().toISOString().split('T')[0], 40),
+    createdAt: prevCreated || serverTimestamp(),
+    updatedAt: serverTimestamp(),
+  }));
+}
+
+export async function syncAcademySettingsToCloud(s: any, feat?: any): Promise<CloudSyncItemResult> {
+  if (!s || !s.name) return { ok: false, synced: false, error: 'Invalid academy settings' };
+  const heroMode = ['default', 'video', 'series'].includes(feat?.heroMode) ? feat.heroMode : 'default';
+  return upsertCloudDoc(
+    'academy_settings',
+    'main',
+    () => ({
+      name: clampStr(s.name || 'Excellence Teaching Home', 160),
+      tagline: clampStr(s.tagline || '', 240),
+      logo: clampMedia(s.logo),
+      heroCover: normalizeHeroCover(s.heroCover),
+      hotline: clampStr(s.hotline || '', 60),
+      supportEmail: clampStr(s.supportEmail || '', 160),
+      mainAddress: clampStr(s.mainAddress || '', 400),
+      aboutText: clampStr(s.aboutText || '', 2000),
+      paymentBkash: clampStr(s.paymentBkash || '', 80),
+      paymentNagad: clampStr(s.paymentNagad || '', 80),
+      paymentRocket: clampStr(s.paymentRocket || '', 80),
+      paymentBank: clampStr(s.paymentBank || '', 300),
+      bookAppUrl: clampStr(s.bookAppUrl || '', 1000),
+      maleTeacherAvatar: clampMedia(s.maleTeacherAvatar),
+      femaleTeacherAvatar: clampMedia(s.femaleTeacherAvatar),
+      featuredHeroMode: heroMode,
+      featuredHeroVideoId: clampStr(feat?.heroVideoId || '', 128),
+      featuredHeroSeriesId: clampStr(feat?.heroSeriesId || '', 128),
+      featuredHeadline: clampStr(feat?.customHeadline || '', 240),
+      featuredSubtitle: clampStr(feat?.customSubtitle || '', 500),
+      featuredBackdropUrl: clampMedia(feat?.customBackdropUrl || ''),
+      updatedAt: serverTimestamp(),
+    }),
+    false
+  );
+}
+
+export async function syncSkillCategoryToCloud(cat: any): Promise<CloudSyncItemResult> {
+  if (!cat || !cat.id) return { ok: false, synced: false, error: 'Invalid category' };
+  const docId = safeId(cat.id, 'cat');
+  return upsertCloudDoc(
+    'skill_categories',
+    docId,
+    () => ({
+      id: docId,
+      code: clampStr(cat.code || 'Z', 16),
+      nameBn: clampStr(cat.nameBn || 'দক্ষতা', 160),
+      nameEn: clampStr(cat.nameEn || 'Skill', 160),
+      skills: clampStrArray(cat.skills, 100, 100),
+      updatedAt: serverTimestamp(),
+    }),
+    false
+  );
+}
+
+export function subscribeToPublicCloudUpdates(onUpdate: (scope: string) => void): () => void {
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  const startedAt = Date.now();
+
+  const triggerUpdate = (scope: string) => {
+    // Ignore initial snapshot hydration burst on initial mount
+    if (Date.now() - startedAt < 1200) return;
+    if (timer) clearTimeout(timer);
+    timer = setTimeout(() => {
+      onUpdate(scope);
+    }, 350);
+  };
+
+  const unsubscribers: Array<() => void> = [];
+
+  try {
+    unsubscribers.push(
+      onSnapshot(
+        doc(db, 'academy_settings', 'main'),
+        (snap) => {
+          if (!snap.metadata.hasPendingWrites) triggerUpdate('academy_settings');
+        },
+        (err) => {
+          try {
+            handleFirestoreError(err, OperationType.GET, 'academy_settings/main');
+          } catch {
+            // logged cleanly
+          }
+        }
+      )
+    );
+
+    const queries: Array<{ scope: string; q: any }> = [
+      {
+        scope: 'entertainment_videos',
+        q: query(collection(db, 'entertainment_videos'), where('publishStatus', '==', 'Published'), limit(100)),
+      },
+      {
+        scope: 'entertainment_series',
+        q: query(collection(db, 'entertainment_series'), where('publishStatus', '==', 'Published'), limit(100)),
+      },
+      {
+        scope: 'entertainment_episodes',
+        q: query(collection(db, 'entertainment_episodes'), where('publishStatus', '==', 'Published'), limit(100)),
+      },
+      {
+        scope: 'video_classes',
+        q: query(collection(db, 'video_classes'), limit(100)),
+      },
+      {
+        scope: 'youtube_playlists',
+        q: query(collection(db, 'youtube_playlists'), limit(50)),
+      },
+      {
+        scope: 'courses',
+        q: query(collection(db, 'courses'), where('status', '==', 'Published'), limit(100)),
+      },
+      {
+        scope: 'academic_books',
+        q: query(collection(db, 'academic_books'), where('status', '==', 'Published'), limit(100)),
+      },
+      {
+        scope: 'reader_books',
+        q: query(collection(db, 'reader_books'), where('status', '==', 'Published'), limit(100)),
+      },
+      {
+        scope: 'posts',
+        q: query(collection(db, 'posts'), where('status', '==', 'Published'), limit(100)),
+      },
+      {
+        scope: 'notifications',
+        q: query(collection(db, 'notifications'), where('audience', '==', 'All'), limit(50)),
+      },
+      {
+        scope: 'resources',
+        q: query(collection(db, 'resources'), limit(100)),
+      },
+      {
+        scope: 'cloth_products',
+        q: query(collection(db, 'cloth_products'), limit(100)),
+      },
+    ];
+
+    for (const entry of queries) {
+      const unsub = onSnapshot(
+        entry.q,
+        (snap: any) => {
+          if (!snap.metadata?.hasPendingWrites && snap.docChanges().length > 0) {
+            triggerUpdate(entry.scope);
+          }
+        },
+        (err) => {
+          console.warn(`Live listener notice for ${entry.scope}:`, err?.message || err);
+        }
+      );
+      unsubscribers.push(unsub);
+    }
+  } catch (err) {
+    console.warn('Could not attach live Firestore listeners:', err);
+  }
+
+  return () => {
+    if (timer) clearTimeout(timer);
+    for (const unsub of unsubscribers) {
+      try {
+        unsub();
+      } catch {
+        // ignore unsubscribe error
+      }
+    }
   };
 }

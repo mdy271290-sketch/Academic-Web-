@@ -2,7 +2,7 @@ import React, { useState, useEffect } from 'react';
 import { motion, AnimatePresence } from 'motion/react';
 import { X, Mail, Phone, Lock, UserPlus, ArrowRight, Upload, CheckCircle2, KeyRound, Eye, EyeOff, Sparkles, GraduationCap, Plus } from 'lucide-react';
 import { User } from '../types';
-import { readFileAsDataUrl } from '../utils/coverGenerator';
+import { compressImageFileToDataUrl } from '../utils/coverGenerator';
 import { CharacterAvatarModal } from './CharacterAvatarModal';
 import { auth, signInWithFirebaseGoogle, AUTHORIZED_ADMIN_EMAILS } from '../firebase';
 import { fetchMyUserProfileFromCloud, syncUserProfileDirectToCloud } from '../utils/cloudSync';
@@ -119,7 +119,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
       return;
     }
     try {
-      const dataUrl = await readFileAsDataUrl(file);
+      const dataUrl = await compressImageFileToDataUrl(file);
       setRegForm((prev) => ({ ...prev, avatar: dataUrl }));
       setErrorMsg('');
     } catch {
@@ -314,7 +314,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
       return;
     }
     try {
-      const dataUrl = await readFileAsDataUrl(file);
+      const dataUrl = await compressImageFileToDataUrl(file);
       setTeacherForm((prev) => ({ ...prev, avatar: dataUrl }));
       setErrorMsg('');
     } catch {

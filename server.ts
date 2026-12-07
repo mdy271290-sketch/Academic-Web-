@@ -10,6 +10,11 @@ import {
   DEFAULT_ENTERTAINMENT_CATEGORIES,
   DEFAULT_ENTERTAINMENT_FEATURED,
 } from './src/data/entertainmentCategories.ts';
+import {
+  isSupabaseConfigured,
+  loadStateFromSupabase,
+  saveStateToSupabase,
+} from './lib/supabaseStore.ts';
 
 dotenv.config();
 
@@ -25,7 +30,8 @@ const ai = new GoogleGenAI({
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
-const DATA_DIR = path.resolve(__dirname, 'data');
+const IS_VERCEL = Boolean(process.env.VERCEL);
+const DATA_DIR = IS_VERCEL ? '/tmp/eth-data' : path.resolve(__dirname, 'data');
 const ENT_UPLOAD_DIR = path.resolve(DATA_DIR, 'uploads', 'entertainment');
 const DB_FILE = path.join(DATA_DIR, 'academy-db.json');
 const SECRET_FILE = path.join(DATA_DIR, '.session-secret');
@@ -42,9 +48,59 @@ function isAuthorizedAdminEmail(email?: string | null): boolean {
   return AUTHORIZED_ADMIN_EMAILS.includes(email.trim().toLowerCase());
 }
 
+interface FirebaseAppletConfig {
+  projectId: string;
+  apiKey: string;
+  firestoreDatabaseId: string;
+}
+
+function loadFirebaseAppletConfig(): FirebaseAppletConfig | null {
+  try {
+    const cfgPath = path.resolve(__dirname, 'firebase-applet-config.json');
+    if (!fs.existsSync(cfgPath)) return null;
+    const parsed = JSON.parse(fs.readFileSync(cfgPath, 'utf-8'));
+    if (parsed?.projectId && parsed?.firestoreDatabaseId) {
+      return {
+        projectId: String(parsed.projectId),
+        apiKey: String(parsed.apiKey || ''),
+        firestoreDatabaseId: String(parsed.firestoreDatabaseId),
+      };
+    }
+  } catch {
+    // ignore missing/malformed config
+  }
+  return null;
+}
+
+const FIREBASE_APPLET_CONFIG = loadFirebaseAppletConfig();
+const publicStreamClients = new Set<Response>();
+const deletedIdsByCol = new Map<string, Set<string>>();
+
+function markDocDeleted(col: string, id?: string | null) {
+  if (!id) return;
+  if (!deletedIdsByCol.has(col)) deletedIdsByCol.set(col, new Set());
+  deletedIdsByCol.get(col)!.add(id);
+}
+
+function broadcastPublicUpdate(scope: string, action = 'updated') {
+  if (publicStreamClients.size === 0) return;
+  const payload = JSON.stringify({ scope, action, at: Date.now() });
+  for (const client of Array.from(publicStreamClients)) {
+    try {
+      client.write(`event: content_updated\ndata: ${payload}\n\n`);
+    } catch {
+      publicStreamClients.delete(client);
+    }
+  }
+}
+
 function loadOrCreateSessionSecret(): string {
   const envSecret = (process.env.SESSION_SECRET || '').trim();
   if (envSecret.length >= 16) return envSecret;
+  const serviceKey = (process.env.SUPABASE_SERVICE_ROLE_KEY || process.env.SUPABASE_SECRET_KEY || '').trim();
+  if (serviceKey) {
+    return crypto.createHmac('sha256', serviceKey).update('eth-session-secret-v1').digest('hex');
+  }
   try {
     if (!fs.existsSync(DATA_DIR)) fs.mkdirSync(DATA_DIR, { recursive: true });
     if (fs.existsSync(SECRET_FILE)) {
@@ -147,6 +203,7 @@ interface DBState {
   entertainmentWatchHistory: any[];
   entertainmentBookmarks: any[];
   entertainmentFeaturedContent: any;
+  youtubePlaylists: any[];
 }
 
 const DEFAULT_DB: DBState = {
@@ -194,7 +251,63 @@ const DEFAULT_DB: DBState = {
   entertainmentWatchHistory: [],
   entertainmentBookmarks: [],
   entertainmentFeaturedContent: structuredClone(DEFAULT_ENTERTAINMENT_FEATURED),
+  youtubePlaylists: [],
 };
+
+function normalizeDB(parsed: any): DBState {
+  const mergedSettings = { ...DEFAULT_DB.academySettings, ...(parsed?.academySettings || {}) };
+  if (
+    !mergedSettings.heroCover ||
+    mergedSettings.heroCover === '/assets/aistudio/file_00000000e1fc8211bd15289d39549a91_e70c6c8b.png'
+  ) {
+    mergedSettings.heroCover = '/assets/aistudio/________________e6daf52f.png';
+  }
+  return {
+    ...DEFAULT_DB,
+    ...(parsed || {}),
+    academySettings: mergedSettings,
+    users: Array.isArray(parsed?.users) ? parsed.users : [],
+    courses: Array.isArray(parsed?.courses) ? parsed.courses : [],
+    academicBooks: Array.isArray(parsed?.academicBooks) ? parsed.academicBooks : [],
+    readerBooks: Array.isArray(parsed?.readerBooks) ? parsed.readerBooks : [],
+    videoClasses: Array.isArray(parsed?.videoClasses) ? parsed.videoClasses : [],
+    clothProducts: Array.isArray(parsed?.clothProducts) ? parsed.clothProducts : [],
+    resources: Array.isArray(parsed?.resources) ? parsed.resources : [],
+    offlineBranches: Array.isArray(parsed?.offlineBranches) ? parsed.offlineBranches : [],
+    offlineBatches: Array.isArray(parsed?.offlineBatches) ? parsed.offlineBatches : [],
+    exams: Array.isArray(parsed?.exams) ? parsed.exams : [],
+    examResults: Array.isArray(parsed?.examResults) ? parsed.examResults : [],
+    posts: Array.isArray(parsed?.posts) ? parsed.posts : [],
+    notifications: Array.isArray(parsed?.notifications) ? parsed.notifications : [],
+    enrollments: Array.isArray(parsed?.enrollments) ? parsed.enrollments : [],
+    payments: Array.isArray(parsed?.payments) ? parsed.payments : [],
+    customerInquiries: Array.isArray(parsed?.customerInquiries) ? parsed.customerInquiries : [],
+    auditLogs: Array.isArray(parsed?.auditLogs) ? parsed.auditLogs : [],
+    skillCategories:
+      Array.isArray(parsed?.skillCategories) && parsed.skillCategories.length > 0
+        ? parsed.skillCategories
+        : structuredClone(DEFAULT_SKILL_CATEGORIES),
+    skillSubmissions: Array.isArray(parsed?.skillSubmissions) ? parsed.skillSubmissions : [],
+    customSkillRequests: Array.isArray(parsed?.customSkillRequests) ? parsed.customSkillRequests : [],
+    skillReports: Array.isArray(parsed?.skillReports) ? parsed.skillReports : [],
+    entertainmentCategories:
+      Array.isArray(parsed?.entertainmentCategories) && parsed.entertainmentCategories.length > 0
+        ? parsed.entertainmentCategories
+        : structuredClone(DEFAULT_ENTERTAINMENT_CATEGORIES),
+    entertainmentVideos: Array.isArray(parsed?.entertainmentVideos) ? parsed.entertainmentVideos : [],
+    entertainmentSeries: Array.isArray(parsed?.entertainmentSeries) ? parsed.entertainmentSeries : [],
+    entertainmentEpisodes: Array.isArray(parsed?.entertainmentEpisodes) ? parsed.entertainmentEpisodes : [],
+    entertainmentWatchHistory: Array.isArray(parsed?.entertainmentWatchHistory)
+      ? parsed.entertainmentWatchHistory
+      : [],
+    entertainmentBookmarks: Array.isArray(parsed?.entertainmentBookmarks) ? parsed.entertainmentBookmarks : [],
+    entertainmentFeaturedContent: {
+      ...DEFAULT_ENTERTAINMENT_FEATURED,
+      ...(parsed?.entertainmentFeaturedContent || {}),
+    },
+    youtubePlaylists: Array.isArray(parsed?.youtubePlaylists) ? parsed.youtubePlaylists : [],
+  };
+}
 
 function loadDB(): DBState {
   try {
@@ -207,32 +320,7 @@ function loadDB(): DBState {
     if (fs.existsSync(DB_FILE)) {
       const raw = fs.readFileSync(DB_FILE, 'utf-8');
       const parsed = JSON.parse(raw);
-      return {
-        ...DEFAULT_DB,
-        ...parsed,
-        academySettings: { ...DEFAULT_DB.academySettings, ...(parsed.academySettings || {}) },
-        customerInquiries: Array.isArray(parsed.customerInquiries) ? parsed.customerInquiries : [],
-        skillCategories:
-          Array.isArray(parsed.skillCategories) && parsed.skillCategories.length > 0
-            ? parsed.skillCategories
-            : structuredClone(DEFAULT_SKILL_CATEGORIES),
-        skillSubmissions: Array.isArray(parsed.skillSubmissions) ? parsed.skillSubmissions : [],
-        customSkillRequests: Array.isArray(parsed.customSkillRequests) ? parsed.customSkillRequests : [],
-        skillReports: Array.isArray(parsed.skillReports) ? parsed.skillReports : [],
-        entertainmentCategories:
-          Array.isArray(parsed.entertainmentCategories) && parsed.entertainmentCategories.length > 0
-            ? parsed.entertainmentCategories
-            : structuredClone(DEFAULT_ENTERTAINMENT_CATEGORIES),
-        entertainmentVideos: Array.isArray(parsed.entertainmentVideos) ? parsed.entertainmentVideos : [],
-        entertainmentSeries: Array.isArray(parsed.entertainmentSeries) ? parsed.entertainmentSeries : [],
-        entertainmentEpisodes: Array.isArray(parsed.entertainmentEpisodes) ? parsed.entertainmentEpisodes : [],
-        entertainmentWatchHistory: Array.isArray(parsed.entertainmentWatchHistory) ? parsed.entertainmentWatchHistory : [],
-        entertainmentBookmarks: Array.isArray(parsed.entertainmentBookmarks) ? parsed.entertainmentBookmarks : [],
-        entertainmentFeaturedContent: {
-          ...DEFAULT_ENTERTAINMENT_FEATURED,
-          ...(parsed.entertainmentFeaturedContent || {}),
-        },
-      };
+      return normalizeDB(parsed);
     }
   } catch (err) {
     console.error('Failed to load DB file, starting clean:', err);
@@ -241,8 +329,13 @@ function loadDB(): DBState {
 }
 
 let db: DBState = loadDB();
+let dbDirty = false;
+let dbMutationGen = 0;
+let lastSupabaseHydrateAt = 0;
+let supabaseHydratePromise: Promise<void> | null = null;
+let supabasePersistPromise: Promise<void> | null = null;
 
-function saveDB() {
+function writeLocalDBFile() {
   try {
     if (!fs.existsSync(DATA_DIR)) {
       fs.mkdirSync(DATA_DIR, { recursive: true });
@@ -251,8 +344,66 @@ function saveDB() {
     fs.writeFileSync(tmpFile, JSON.stringify(db, null, 2), 'utf-8');
     fs.renameSync(tmpFile, DB_FILE);
   } catch (err) {
-    console.error('Failed to persist DB:', err);
+    console.warn('Local DB write skipped/failed:', err instanceof Error ? err.message : err);
   }
+}
+
+async function ensureSupabaseHydrated(): Promise<void> {
+  if (!isSupabaseConfigured() || dbDirty) return;
+  const ttlMs = IS_VERCEL ? 2000 : 15000;
+  if (lastSupabaseHydrateAt > 0 && Date.now() - lastSupabaseHydrateAt < ttlMs) {
+    return;
+  }
+  if (supabaseHydratePromise) {
+    await supabaseHydratePromise;
+    return;
+  }
+  supabaseHydratePromise = (async () => {
+    try {
+      const cloudState = await loadStateFromSupabase();
+      if (cloudState && !dbDirty) {
+        db = normalizeDB(cloudState);
+        writeLocalDBFile();
+      }
+      lastSupabaseHydrateAt = Date.now();
+    } finally {
+      supabaseHydratePromise = null;
+    }
+  })();
+  await supabaseHydratePromise;
+}
+
+async function flushSupabasePersist(): Promise<void> {
+  if (!isSupabaseConfigured() || !dbDirty) return;
+  if (supabasePersistPromise) {
+    await supabasePersistPromise;
+    if (!dbDirty) return;
+  }
+  supabasePersistPromise = (async () => {
+    try {
+      while (dbDirty) {
+        const gen = dbMutationGen;
+        const ok = await saveStateToSupabase(db);
+        if (ok && dbMutationGen === gen) {
+          dbDirty = false;
+          lastSupabaseHydrateAt = Date.now();
+          break;
+        }
+        if (!ok || dbMutationGen === gen) {
+          break;
+        }
+      }
+    } finally {
+      supabasePersistPromise = null;
+    }
+  })();
+  await supabasePersistPromise;
+}
+
+function saveDB() {
+  dbMutationGen++;
+  dbDirty = true;
+  writeLocalDBFile();
 }
 
 function hashPassword(password: string): string {
@@ -271,13 +422,33 @@ function verifyPassword(password: string, storedHash: string): boolean {
   return crypto.timingSafeEqual(derived, keyBuf);
 }
 
-function signToken(payload: { userId: string; role: string; exp: number }): string {
+interface TokenPayload {
+  userId: string;
+  role: string;
+  exp: number;
+  email?: string;
+  name?: string;
+  ownerUid?: string;
+}
+
+function signToken(payload: TokenPayload): string {
   const data = Buffer.from(JSON.stringify(payload)).toString('base64url');
   const sig = crypto.createHmac('sha256', TOKEN_SECRET).update(data).digest('base64url');
   return `${data}.${sig}`;
 }
 
-function verifyToken(token: string): { userId: string; role: string; exp: number } | null {
+function issueUserToken(user: UserRecord): string {
+  return signToken({
+    userId: user.id,
+    role: user.role,
+    email: user.email || '',
+    name: user.name || '',
+    ownerUid: user.ownerUid || '',
+    exp: Date.now() + 7 * 24 * 3600 * 1000,
+  });
+}
+
+function verifyToken(token: string): TokenPayload | null {
   try {
     const [data, sig] = token.split('.');
     if (!data || !sig) return null;
@@ -291,6 +462,403 @@ function verifyToken(token: string): { userId: string; role: string; exp: number
   } catch {
     return null;
   }
+}
+
+let cachedGoogleCerts: { certs: Record<string, string>; expiresAt: number } | null = null;
+
+async function getGoogleSecureTokenCerts(): Promise<Record<string, string>> {
+  if (cachedGoogleCerts && cachedGoogleCerts.expiresAt > Date.now()) {
+    return cachedGoogleCerts.certs;
+  }
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 3500);
+  try {
+    const resp = await fetch(
+      'https://www.googleapis.com/robot/v1/metadata/x509/securetoken@system.gserviceaccount.com',
+      { signal: controller.signal }
+    );
+    if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+    const certs = (await resp.json()) as Record<string, string>;
+    const cc = resp.headers.get('cache-control') || '';
+    const maxAgeMatch = cc.match(/max-age=(\d+)/i);
+    const maxAgeSec = maxAgeMatch ? Math.max(60, parseInt(maxAgeMatch[1], 10)) : 3600;
+    cachedGoogleCerts = { certs, expiresAt: Date.now() + maxAgeSec * 1000 };
+    return certs;
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+
+async function verifyFirebaseIdToken(idToken: string): Promise<Record<string, any> | null> {
+  try {
+    const parts = idToken.split('.');
+    if (parts.length !== 3) return null;
+    const [headerB64, payloadB64, sigB64] = parts;
+    const header = JSON.parse(Buffer.from(headerB64, 'base64url').toString('utf-8'));
+    const claims = JSON.parse(Buffer.from(payloadB64, 'base64url').toString('utf-8'));
+    if (header?.alg !== 'RS256' || typeof header?.kid !== 'string') return null;
+
+    const projectId = FIREBASE_APPLET_CONFIG?.projectId || 'adroit-surge-sc9s2';
+    const expectedIss = `https://securetoken.google.com/${projectId}`;
+    const nowSec = Math.floor(Date.now() / 1000);
+    if (
+      claims?.aud !== projectId ||
+      claims?.iss !== expectedIss ||
+      typeof claims?.exp !== 'number' ||
+      claims.exp <= nowSec ||
+      typeof claims?.sub !== 'string' ||
+      !claims.sub.trim()
+    ) {
+      return null;
+    }
+
+    const certs = await getGoogleSecureTokenCerts();
+    const pem = certs[header.kid];
+    if (!pem) return null;
+
+    const verifier = crypto.createVerify('RSA-SHA256');
+    verifier.update(`${headerB64}.${payloadB64}`);
+    verifier.end();
+    const sigBuf = Buffer.from(sigB64, 'base64url');
+    if (!verifier.verify(pem, sigBuf)) return null;
+
+    return claims;
+  } catch {
+    return null;
+  }
+}
+
+let lastFirestoreHydrateAt = 0;
+let firestoreHydratePromise: Promise<void> | null = null;
+
+function parseFirestoreValue(val: any): any {
+  if (!val || typeof val !== 'object') return undefined;
+  if ('nullValue' in val) return null;
+  if ('stringValue' in val) return val.stringValue;
+  if ('booleanValue' in val) return Boolean(val.booleanValue);
+  if ('integerValue' in val) return Number(val.integerValue);
+  if ('doubleValue' in val) return Number(val.doubleValue);
+  if ('timestampValue' in val) return val.timestampValue;
+  if ('arrayValue' in val) {
+    const vals = Array.isArray(val.arrayValue?.values) ? val.arrayValue.values : [];
+    return vals.map(parseFirestoreValue).filter((x: any) => x !== undefined);
+  }
+  if ('mapValue' in val) {
+    const fields = val.mapValue?.fields || {};
+    const obj: Record<string, any> = {};
+    for (const [k, v] of Object.entries(fields)) {
+      const parsed = parseFirestoreValue(v);
+      if (parsed !== undefined) obj[k] = parsed;
+    }
+    return obj;
+  }
+  return undefined;
+}
+
+function decodeFirestoreDocument(doc: any): any | null {
+  if (!doc || typeof doc !== 'object' || typeof doc.name !== 'string') return null;
+  const docId = doc.name.split('/').pop() || '';
+  const fields = doc.fields || {};
+  const obj: Record<string, any> = {};
+  for (const [k, v] of Object.entries(fields)) {
+    const parsed = parseFirestoreValue(v);
+    if (parsed !== undefined) obj[k] = parsed;
+  }
+  if (!obj.id && docId) obj.id = docId;
+  return obj;
+}
+
+async function fetchFirestoreSingleDoc(col: string, docId: string): Promise<any | null> {
+  if (!FIREBASE_APPLET_CONFIG) return null;
+  const { projectId, firestoreDatabaseId, apiKey } = FIREBASE_APPLET_CONFIG;
+  const url = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(projectId)}/databases/${encodeURIComponent(firestoreDatabaseId)}/documents/${encodeURIComponent(col)}/${encodeURIComponent(docId)}${apiKey ? `?key=${encodeURIComponent(apiKey)}` : ''}`;
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 3000);
+  try {
+    const resp = await fetch(url, { signal: controller.signal });
+    if (!resp.ok) return null;
+    const raw = await resp.json();
+    return decodeFirestoreDocument(raw);
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+
+async function queryFirestorePublicCollection(
+  col: string,
+  whereFilter?: { field: string; value: string | boolean }
+): Promise<any[] | null> {
+  if (!FIREBASE_APPLET_CONFIG) return null;
+  const { projectId, firestoreDatabaseId, apiKey } = FIREBASE_APPLET_CONFIG;
+  const url = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(projectId)}/databases/${encodeURIComponent(firestoreDatabaseId)}/documents:runQuery${apiKey ? `?key=${encodeURIComponent(apiKey)}` : ''}`;
+  const structuredQuery: any = {
+    from: [{ collectionId: col }],
+    limit: 500,
+  };
+  if (whereFilter) {
+    structuredQuery.where = {
+      fieldFilter: {
+        field: { fieldPath: whereFilter.field },
+        op: 'EQUAL',
+        value:
+          typeof whereFilter.value === 'boolean'
+            ? { booleanValue: whereFilter.value }
+            : { stringValue: String(whereFilter.value) },
+      },
+    };
+  }
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 3000);
+  try {
+    const resp = await fetch(url, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ structuredQuery }),
+      signal: controller.signal,
+    });
+    if (!resp.ok) return null;
+    const rows = (await resp.json()) as any[];
+    if (!Array.isArray(rows)) return null;
+    return rows
+      .map((r) => decodeFirestoreDocument(r?.document))
+      .filter((d): d is Record<string, any> => Boolean(d));
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+
+function getItemTimestampMs(item: any): number {
+  const raw = item?.updatedAt || item?.lastUpdatedAt || item?.createdAt || '';
+  const ts = raw ? Date.parse(String(raw)) : NaN;
+  return Number.isFinite(ts) ? ts : 0;
+}
+
+function mergeHydratedCollection<T extends { id?: string }>(
+  col: string,
+  existing: T[],
+  incoming: T[] | null
+): { next: T[]; changed: boolean } {
+  if (!Array.isArray(incoming) || incoming.length === 0) {
+    return { next: existing, changed: false };
+  }
+  const delSet = deletedIdsByCol.get(col);
+  const map = new Map<string, T>();
+  for (const item of existing) {
+    if (item?.id) map.set(item.id, item);
+  }
+  let changed = false;
+  for (const item of incoming) {
+    if (!item?.id) continue;
+    if (delSet && delSet.has(item.id)) continue;
+    const prev = map.get(item.id);
+    if (!prev) {
+      map.set(item.id, item);
+      changed = true;
+    } else {
+      const cloudTs = getItemTimestampMs(item);
+      const localTs = getItemTimestampMs(prev);
+      if (cloudTs > localTs) {
+        map.set(item.id, { ...prev, ...item });
+        changed = true;
+      }
+    }
+  }
+  return { next: Array.from(map.values()), changed };
+}
+
+async function ensureFirestorePublicHydrated(force = false): Promise<void> {
+  if (!FIREBASE_APPLET_CONFIG) return;
+  if (!force && lastFirestoreHydrateAt > 0 && Date.now() - lastFirestoreHydrateAt < 20000) {
+    return;
+  }
+  if (firestoreHydratePromise) {
+    await firestoreHydratePromise;
+    return;
+  }
+  firestoreHydratePromise = (async () => {
+    try {
+      const [
+        settingsDoc,
+        courses,
+        academicBooks,
+        readerBooks,
+        videoClasses,
+        youtubePlaylists,
+        clothProducts,
+        resources,
+        offlineBranches,
+        offlineBatches,
+        exams,
+        posts,
+        notifications,
+        entertainmentVideos,
+        entertainmentSeries,
+        entertainmentEpisodes,
+        skillCategories,
+        skillSubmissions,
+        publicProfiles,
+      ] = await Promise.all([
+        fetchFirestoreSingleDoc('academy_settings', 'main'),
+        queryFirestorePublicCollection('courses', { field: 'status', value: 'Published' }),
+        queryFirestorePublicCollection('academic_books', { field: 'status', value: 'Published' }),
+        queryFirestorePublicCollection('reader_books', { field: 'status', value: 'Published' }),
+        queryFirestorePublicCollection('video_classes'),
+        queryFirestorePublicCollection('youtube_playlists'),
+        queryFirestorePublicCollection('cloth_products'),
+        queryFirestorePublicCollection('resources'),
+        queryFirestorePublicCollection('offline_branches'),
+        queryFirestorePublicCollection('offline_batches'),
+        queryFirestorePublicCollection('exams'),
+        queryFirestorePublicCollection('posts', { field: 'status', value: 'Published' }),
+        queryFirestorePublicCollection('notifications', { field: 'audience', value: 'All' }),
+        queryFirestorePublicCollection('entertainment_videos', { field: 'publishStatus', value: 'Published' }),
+        queryFirestorePublicCollection('entertainment_series', { field: 'publishStatus', value: 'Published' }),
+        queryFirestorePublicCollection('entertainment_episodes', { field: 'publishStatus', value: 'Published' }),
+        queryFirestorePublicCollection('skill_categories'),
+        queryFirestorePublicCollection('skill_submissions', { field: 'moderationStatus', value: 'Approved' }),
+        queryFirestorePublicCollection('public_profiles', { field: 'showProfilePublicly', value: true }),
+      ]);
+
+      let dirty = false;
+
+      if (settingsDoc) {
+        const s = db.academySettings;
+        const hero =
+          settingsDoc.heroCover &&
+          settingsDoc.heroCover !== '/assets/aistudio/file_00000000e1fc8211bd15289d39549a91_e70c6c8b.png'
+            ? settingsDoc.heroCover
+            : s.heroCover;
+        db.academySettings = {
+          ...s,
+          name: settingsDoc.name || s.name,
+          tagline: settingsDoc.tagline ?? s.tagline,
+          logo: settingsDoc.logo || s.logo,
+          heroCover: hero,
+          hotline: settingsDoc.hotline ?? s.hotline,
+          supportEmail: settingsDoc.supportEmail ?? s.supportEmail,
+          mainAddress: settingsDoc.mainAddress ?? s.mainAddress,
+          aboutText: settingsDoc.aboutText ?? s.aboutText,
+          paymentBkash: settingsDoc.paymentBkash ?? s.paymentBkash,
+          paymentNagad: settingsDoc.paymentNagad ?? s.paymentNagad,
+          paymentRocket: settingsDoc.paymentRocket ?? s.paymentRocket,
+          paymentBank: settingsDoc.paymentBank ?? s.paymentBank,
+          bookAppUrl: settingsDoc.bookAppUrl ?? s.bookAppUrl,
+          maleTeacherAvatar: settingsDoc.maleTeacherAvatar || s.maleTeacherAvatar,
+          femaleTeacherAvatar: settingsDoc.femaleTeacherAvatar || s.femaleTeacherAvatar,
+        };
+        if (settingsDoc.featuredHeroMode) {
+          db.entertainmentFeaturedContent = {
+            ...DEFAULT_ENTERTAINMENT_FEATURED,
+            ...db.entertainmentFeaturedContent,
+            heroMode: settingsDoc.featuredHeroMode,
+            heroVideoId: settingsDoc.featuredHeroVideoId || '',
+            heroSeriesId: settingsDoc.featuredHeroSeriesId || '',
+            customHeadline: settingsDoc.featuredHeadline || DEFAULT_ENTERTAINMENT_FEATURED.customHeadline,
+            customSubtitle: settingsDoc.featuredSubtitle || DEFAULT_ENTERTAINMENT_FEATURED.customSubtitle,
+            customBackdropUrl: settingsDoc.featuredBackdropUrl || DEFAULT_ENTERTAINMENT_FEATURED.customBackdropUrl,
+          };
+        }
+        dirty = true;
+      }
+
+      const applyCol = (
+        col: string,
+        key: keyof DBState,
+        incoming: any[] | null
+      ) => {
+        const current = Array.isArray(db[key]) ? (db[key] as any[]) : [];
+        const res = mergeHydratedCollection(col, current, incoming);
+        if (res.changed) {
+          (db as any)[key] = res.next;
+          dirty = true;
+        }
+      };
+
+      applyCol('courses', 'courses', courses);
+      applyCol('academic_books', 'academicBooks', academicBooks);
+      applyCol('reader_books', 'readerBooks', readerBooks);
+      applyCol('video_classes', 'videoClasses', videoClasses);
+      applyCol('youtube_playlists', 'youtubePlaylists', youtubePlaylists);
+      applyCol('cloth_products', 'clothProducts', clothProducts);
+      applyCol('resources', 'resources', resources);
+      applyCol('offline_branches', 'offlineBranches', offlineBranches);
+      applyCol('offline_batches', 'offlineBatches', offlineBatches);
+      applyCol('exams', 'exams', exams);
+      applyCol('posts', 'posts', posts);
+      applyCol('notifications', 'notifications', notifications);
+      applyCol('entertainment_videos', 'entertainmentVideos', entertainmentVideos);
+      applyCol('entertainment_series', 'entertainmentSeries', entertainmentSeries);
+      applyCol('entertainment_episodes', 'entertainmentEpisodes', entertainmentEpisodes);
+      applyCol('skill_categories', 'skillCategories', skillCategories);
+      applyCol('skill_submissions', 'skillSubmissions', skillSubmissions);
+
+      if (Array.isArray(publicProfiles) && publicProfiles.length > 0) {
+        const userMap = new Map<string, UserRecord>();
+        for (const u of db.users) userMap.set(u.id, u);
+        for (const p of publicProfiles) {
+          if (!p?.id || !p?.name || userMap.has(p.id)) continue;
+          const restoredRole: 'Student' | 'Teacher' = p.role === 'Teacher' ? 'Teacher' : 'Student';
+          userMap.set(p.id, {
+            id: p.id,
+            ownerUid: p.ownerUid,
+            name: p.name,
+            email: '',
+            mobile: '',
+            role: restoredRole,
+            fatherName: '',
+            motherName: '',
+            institution: p.institution || '',
+            classLevel: p.classLevel || (restoredRole === 'Teacher' ? 'Instructor' : 'HSC'),
+            department: ['Science', 'Arts', 'Commerce', 'Humanities'].includes(p.department) ? p.department : 'Science',
+            board: p.board || 'Dhaka',
+            session: p.session || '2026',
+            address: '',
+            avatar: p.avatar || '',
+            coverPhoto: p.coverPhoto || '',
+            bio: p.bio || '',
+            dreams: p.dreams || '',
+            bestSubjects: Array.isArray(p.bestSubjects) ? p.bestSubjects : [],
+            skills: Array.isArray(p.skills) ? p.skills : [],
+            achievements: Array.isArray(p.achievements) ? p.achievements : [],
+            ...(restoredRole === 'Teacher'
+              ? {
+                  teacherApproved: true,
+                  designation: p.designation || 'শিক্ষক (Faculty Instructor)',
+                  experience: p.experience || '',
+                  qualifications: p.qualifications || '',
+                  subjects: Array.isArray(p.subjects) ? p.subjects : [],
+                }
+              : {}),
+            enrolledCourses: [],
+            purchasedBooks: [],
+            enrolledBatches: [],
+            guardianConsent: true,
+            privacy: {
+              showProfilePublicly: p.showProfilePublicly !== false,
+              showAvatarPublicly: p.showAvatarPublicly !== false,
+              showInstitution: p.showInstitution !== false,
+              showAchievements: p.showAchievements !== false,
+            },
+            createdAt: p.createdAt || new Date().toISOString(),
+          });
+          dirty = true;
+        }
+        db.users = Array.from(userMap.values());
+      }
+
+      if (dirty) {
+        writeLocalDBFile();
+      }
+      lastFirestoreHydrateAt = Date.now();
+    } finally {
+      firestoreHydratePromise = null;
+    }
+  })();
+  await firestoreHydratePromise;
 }
 
 const otpStore = new Map<string, { code: string; expiresAt: number }>();
@@ -325,7 +893,57 @@ function authenticate(req: AuthRequest, res: Response, next: NextFunction) {
   if (!payload) {
     return res.status(401).json({ success: false, message: 'সেশনের মেয়াদ শেষ হয়েছে। অনুগ্রহ করে আবার লগইন করুন।' });
   }
-  const user = db.users.find((u) => u.id === payload.userId);
+  let user =
+    db.users.find((u) => u.id === payload.userId) ||
+    (payload.email ? db.users.find((u) => u.email.trim().toLowerCase() === payload.email!.trim().toLowerCase()) : undefined) ||
+    (payload.ownerUid ? db.users.find((u) => u.ownerUid && u.ownerUid === payload.ownerUid) : undefined);
+
+  if (!user && payload.userId) {
+    const safeRole: 'Student' | 'Teacher' | 'Admin' =
+      payload.role === 'Admin' && isAuthorizedAdminEmail(payload.email)
+        ? 'Admin'
+        : payload.role === 'Teacher'
+        ? 'Teacher'
+        : 'Student';
+    const cleanEmail = (payload.email || '').trim().toLowerCase();
+    user = {
+      id: payload.userId,
+      ownerUid: payload.ownerUid || undefined,
+      name: payload.name || (cleanEmail ? cleanEmail.split('@')[0] : 'Excellence Member'),
+      email: cleanEmail,
+      mobile: '',
+      role: safeRole,
+      fatherName: '',
+      motherName: '',
+      institution: safeRole === 'Admin' ? db.academySettings.name : '',
+      classLevel: safeRole === 'Admin' ? 'Administration' : safeRole === 'Teacher' ? 'Instructor' : 'HSC',
+      department: 'Science',
+      board: 'Dhaka',
+      session: '2026',
+      address: '',
+      avatar: safeRole === 'Admin' ? db.academySettings.logo : '',
+      bio: '',
+      dreams: '',
+      bestSubjects: [],
+      skills: [],
+      achievements: [],
+      ...(safeRole === 'Teacher' ? { teacherApproved: true, designation: 'শিক্ষক (Faculty Instructor)', subjects: [] } : {}),
+      enrolledCourses: [],
+      purchasedBooks: [],
+      enrolledBatches: [],
+      guardianConsent: true,
+      privacy: {
+        showProfilePublicly: safeRole !== 'Admin',
+        showAvatarPublicly: safeRole !== 'Admin',
+        showInstitution: safeRole !== 'Admin',
+        showAchievements: safeRole !== 'Admin',
+      },
+      createdAt: new Date().toISOString(),
+    };
+    db.users.push(user);
+    saveDB();
+  }
+
   if (!user) {
     return res.status(401).json({ success: false, message: 'অ্যাকাউন্ট পাওয়া যায়নি।' });
   }
@@ -410,6 +1028,56 @@ function extractYouTubeId(url: string): string | null {
     return null;
   } catch {
     return null;
+  }
+}
+
+function extractYouTubePlaylistId(input: string): string | null {
+  const raw = String(input || '').trim();
+  if (!raw) return null;
+  if (/^(PL|UU|FL|LL|OLAK|RDCLAK)[a-zA-Z0-9_-]{8,120}$/.test(raw)) {
+    return raw;
+  }
+  try {
+    const parsed = new URL(raw);
+    const host = parsed.hostname.replace(/^www\./, '').toLowerCase();
+    if (!['youtube.com', 'm.youtube.com', 'youtu.be', 'music.youtube.com'].includes(host)) {
+      return null;
+    }
+    const listId = parsed.searchParams.get('list');
+    if (listId && /^[a-zA-Z0-9_-]{8,120}$/.test(listId)) {
+      return listId;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+function parseIsoDurationToDisplay(iso: string): string {
+  const m = /^PT(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)S)?$/i.exec(String(iso || '').trim());
+  if (!m) return '';
+  const h = parseInt(m[1] || '0', 10);
+  const min = parseInt(m[2] || '0', 10);
+  const sec = parseInt(m[3] || '0', 10);
+  if (h === 0 && min === 0 && sec === 0) return '';
+  if (h > 0) {
+    return `${h}:${String(min).padStart(2, '0')}:${String(sec).padStart(2, '0')}`;
+  }
+  return `${min}:${String(sec).padStart(2, '0')}`;
+}
+
+function deleteLocalMediaFileIfOwned(storageUrl?: string | null): void {
+  const raw = String(storageUrl || '').trim();
+  if (!raw.startsWith('/api/entertainment/media/')) return;
+  const filename = path.basename(raw.slice('/api/entertainment/media/'.length));
+  if (!/^[a-zA-Z0-9._-]+\.(mp4|webm|mov)$/i.test(filename)) return;
+  try {
+    const resolved = path.resolve(ENT_UPLOAD_DIR, filename);
+    if (resolved.startsWith(ENT_UPLOAD_DIR + path.sep) && fs.existsSync(resolved)) {
+      fs.unlinkSync(resolved);
+    }
+  } catch {
+    // ignore file unlink errors cleanly
   }
 }
 
@@ -532,12 +1200,68 @@ function sanitizeSkillDetailsPayload(body: any) {
   return out;
 }
 
-async function startServer() {
+function createApiApp() {
   const app = express();
   app.use(express.json({ limit: '25mb' }));
 
+  app.get('/api/health', (_req, res) => {
+    res.json({ ok: true, supabase: isSupabaseConfigured(), vercel: IS_VERCEL });
+  });
+
+  // Hydrate from Supabase before handling API routes & flush mutations before returning response
+  app.use('/api', async (req: Request, res: Response, next: NextFunction) => {
+    try {
+      if (isSupabaseConfigured()) {
+        await ensureSupabaseHydrated();
+      }
+    } catch {
+      // continue cleanly even if initial cloud read fails
+    }
+
+    if (['POST', 'PUT', 'PATCH', 'DELETE'].includes(req.method)) {
+      const origJson = res.json.bind(res);
+      res.json = ((body?: any) => {
+        if (dbDirty && isSupabaseConfigured()) {
+          flushSupabasePersist()
+            .catch((err) => console.error('Supabase persist flush error:', err))
+            .finally(() => origJson(body));
+          return res;
+        }
+        return origJson(body);
+      }) as any;
+    }
+    next();
+  });
+
+  // Real-time Server-Sent Events stream for instant public catalog updates across all clients
+  app.get('/api/public/stream', (req, res) => {
+    res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+    res.setHeader('Cache-Control', 'no-cache, no-transform');
+    res.setHeader('Connection', 'keep-alive');
+    res.setHeader('X-Accel-Buffering', 'no');
+    res.flushHeaders?.();
+
+    publicStreamClients.add(res);
+    res.write(': connected\n\n');
+
+    const pingTimer = setInterval(() => {
+      try {
+        res.write(': ping\n\n');
+      } catch {
+        clearInterval(pingTimer);
+        publicStreamClients.delete(res);
+      }
+    }, 25000);
+
+    req.on('close', () => {
+      clearInterval(pingTimer);
+      publicStreamClients.delete(res);
+    });
+  });
+
   // Public state — strictly NO private PII, NO audit logs, NO payment records, NO answer keys
-  app.get('/api/public/state', (_req, res) => {
+  app.get('/api/public/state', async (_req, res) => {
+    await ensureFirestorePublicHydrated(lastFirestoreHydrateAt === 0).catch(() => {});
     const teachers = db.users
       .filter((u) => u.role === 'Teacher')
       .map((t) => ({
@@ -619,6 +1343,7 @@ async function startServer() {
       entertainmentSeries: publishedEntertainmentSeries,
       entertainmentEpisodes: publishedEntertainmentEpisodes,
       entertainmentFeaturedContent: db.entertainmentFeaturedContent || DEFAULT_ENTERTAINMENT_FEATURED,
+      youtubePlaylists: db.youtubePlaylists || [],
       stats: {
         totalStudents: db.users.filter((u) => u.role === 'Student').length,
         totalTeachers: teachers.length,
@@ -633,7 +1358,8 @@ async function startServer() {
   // ================= STUDENT SKILLS & ENTREPRENEURSHIP PUBLIC + USER APIS =================
 
   // Search, filter & paginate approved student skill works
-  app.get('/api/skills', (req, res) => {
+  app.get('/api/skills', async (req, res) => {
+    await ensureFirestorePublicHydrated(lastFirestoreHydrateAt === 0).catch(() => {});
     const q = String(req.query.q || '').trim().toLowerCase();
     const categoryGroupId = String(req.query.categoryGroupId || '').trim();
     const skill = String(req.query.skill || '').trim().toLowerCase();
@@ -817,6 +1543,7 @@ async function startServer() {
     const now = new Date().toISOString();
     const submission = {
       id: `sk-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      ownerUid: user.ownerUid || user.id,
       ownerId: user.id,
       ownerName: user.name,
       ownerAvatar: user.avatar || '',
@@ -858,6 +1585,9 @@ async function startServer() {
     }
 
     addAuditLog(user.name, `Submitted skill work "${submission.title}" (${moderationStatus})`);
+    if (moderationStatus === 'Approved') {
+      broadcastPublicUpdate('skills', 'created');
+    }
     res.json({
       success: true,
       submission: enrichSkillSubmissionForPublic(submission),
@@ -877,7 +1607,7 @@ async function startServer() {
     if (!sub) {
       return res.status(404).json({ success: false, message: 'কাজটি খুঁজে পাওয়া যায়নি।' });
     }
-    const isAdminUser = user.role === 'Admin' && user.email.trim().toLowerCase() === ADMIN_EMAIL;
+    const isAdminUser = user.role === 'Admin' && isAuthorizedAdminEmail(user.email);
     if (sub.ownerId !== user.id && !isAdminUser) {
       return res.status(403).json({ success: false, message: 'শুধুমাত্র নিজের পোস্ট সম্পাদনা করতে পারবেন।' });
     }
@@ -950,13 +1680,15 @@ async function startServer() {
     if (idx === -1) return res.status(404).json({ success: false, message: 'কাজটি পাওয়া যায়নি।' });
 
     const sub = db.skillSubmissions[idx];
-    const isAdminUser = user.role === 'Admin' && user.email.trim().toLowerCase() === ADMIN_EMAIL;
+    const isAdminUser = user.role === 'Admin' && isAuthorizedAdminEmail(user.email);
     if (sub.ownerId !== user.id && !isAdminUser) {
       return res.status(403).json({ success: false, message: 'এই কাজটি মোছার অনুমতি আপনার নেই।' });
     }
 
     const [removed] = db.skillSubmissions.splice(idx, 1);
+    markDocDeleted('skill_submissions', removed.id);
     addAuditLog(user.name, `Deleted skill work "${removed.title}"`);
+    broadcastPublicUpdate('skills', 'deleted');
     res.json({ success: true, message: 'কাজটি মুছে ফেলা হয়েছে।' });
   });
 
@@ -1105,7 +1837,8 @@ async function startServer() {
   });
 
   // Public Knowledge & Entertainment overview (strictly published items)
-  app.get('/api/entertainment/overview', (req, res) => {
+  app.get('/api/entertainment/overview', async (req, res) => {
+    await ensureFirestorePublicHydrated(lastFirestoreHydrateAt === 0).catch(() => {});
     const q = String(req.query.q || '').trim().toLowerCase();
     const filter = String(req.query.filter || 'all').trim().toLowerCase();
 
@@ -1279,7 +2012,7 @@ async function startServer() {
 
   // Check whether Admin account has claimed a password yet (does NOT reveal admin email!)
   app.get('/api/auth/status', (_req, res) => {
-    const adminUser = db.users.find((u) => u.email.trim().toLowerCase() === ADMIN_EMAIL);
+    const adminUser = db.users.find((u) => isAuthorizedAdminEmail(u.email) && Boolean(u.passwordHash));
     const envPassSet = Boolean(process.env.ADMIN_PASSCODE && process.env.ADMIN_PASSCODE.trim().length > 0);
     res.json({
       adminClaimed: Boolean(adminUser?.passwordHash) || envPassSet,
@@ -1317,7 +2050,7 @@ async function startServer() {
 
     if (!user) {
       const isEmail = identifier.includes('@');
-      if (isEmail && identifier === ADMIN_EMAIL) {
+      if (isEmail && isAuthorizedAdminEmail(identifier)) {
         return res.status(403).json({
           success: false,
           message: 'অ্যাডমিন অ্যাকাউন্টের জন্য পাসওয়ার্ড যাচাই প্রয়োজন।',
@@ -1359,7 +2092,7 @@ async function startServer() {
       addAuditLog(user.name, `Registered via OTP (${user.mobile || user.email})`);
     }
 
-    const token = signToken({ userId: user.id, role: user.role, exp: Date.now() + 7 * 24 * 3600 * 1000 });
+    const token = issueUserToken(user);
     res.json({ success: true, token, user: sanitizeUser(user) });
   });
 
@@ -1375,21 +2108,12 @@ async function startServer() {
     let verifiedUid = '';
     let verifiedName = '';
     let verifiedPicture = '';
-    try {
-      // Decode JWT payload parts (split by .) without needing external admin sdk
-      const parts = idToken.split('.');
-      if (parts.length === 3) {
-        const payloadJson = Buffer.from(parts[1], 'base64url').toString('utf-8');
-        const claims = JSON.parse(payloadJson);
-        if (claims && typeof claims.email === 'string' && claims.email_verified === true && typeof claims.sub === 'string') {
-          verifiedEmail = claims.email.trim().toLowerCase();
-          verifiedUid = claims.sub.trim();
-          verifiedName = typeof claims.name === 'string' ? claims.name : '';
-          verifiedPicture = typeof claims.picture === 'string' ? claims.picture : '';
-        }
-      }
-    } catch {
-      // invalid token
+    const claims = await verifyFirebaseIdToken(idToken);
+    if (claims && typeof claims.email === 'string' && claims.email_verified === true && typeof claims.sub === 'string') {
+      verifiedEmail = claims.email.trim().toLowerCase();
+      verifiedUid = claims.sub.trim();
+      verifiedName = typeof claims.name === 'string' ? claims.name : '';
+      verifiedPicture = typeof claims.picture === 'string' ? claims.picture : '';
     }
 
     if (!verifiedEmail || !verifiedUid) {
@@ -1441,13 +2165,16 @@ async function startServer() {
         user.ownerUid = verifiedUid;
       }
       saveDB();
-      const token = signToken({ userId: user.id, role: 'Admin', exp: Date.now() + 7 * 24 * 3600 * 1000 });
+      const token = issueUserToken(user);
       return res.json({ success: true, token, user: sanitizeUser(user) });
     }
 
     // Student / Teacher recovery or creation from verified Firebase user + optional Firestore profile
+    const cp = cloudProfile || {};
+    const sanitizeIdArray = (val: unknown, max = 200): string[] =>
+      Array.isArray(val) ? Array.from(new Set(val.map((x: any) => sanitizeText(x, 128)).filter(Boolean))).slice(0, max) : [];
+
     if (!user) {
-      const cp = cloudProfile || {};
       const recoveredRole: 'Student' | 'Teacher' = cp.role === 'Teacher' ? 'Teacher' : 'Student';
       const recoveredSubjects = Array.isArray(cp.subjects)
         ? cp.subjects.map((s: any) => sanitizeText(s, 80)).filter(Boolean).slice(0, 30)
@@ -1476,16 +2203,16 @@ async function startServer() {
         achievements: Array.isArray(cp.achievements) ? cp.achievements.map((s: any) => sanitizeText(s, 160)).filter(Boolean) : [],
         ...(recoveredRole === 'Teacher'
           ? {
-              teacherApproved: true,
+              teacherApproved: cp.teacherApproved !== false,
               designation: sanitizeText(cp.designation || 'শিক্ষক (Faculty Instructor)', 120),
               experience: sanitizeText(cp.experience || '', 160),
               qualifications: sanitizeText(cp.qualifications || '', 240),
               subjects: recoveredSubjects,
             }
           : {}),
-        enrolledCourses: [],
-        purchasedBooks: [],
-        enrolledBatches: [],
+        enrolledCourses: sanitizeIdArray(cp.enrolledCourses, 200),
+        purchasedBooks: sanitizeIdArray(cp.purchasedBooks, 200),
+        enrolledBatches: sanitizeIdArray(cp.enrolledBatches, 100),
         guardianConsent: cp.guardianConsent !== false,
         privacy: {
           showProfilePublicly: cp.showProfilePublicly !== false,
@@ -1497,12 +2224,31 @@ async function startServer() {
       };
       db.users.push(user);
       saveDB();
-    } else if (!user.ownerUid) {
-      user.ownerUid = verifiedUid;
-      saveDB();
+    } else {
+      let dirty = false;
+      if (!user.ownerUid) {
+        user.ownerUid = verifiedUid;
+        dirty = true;
+      }
+      const cloudCourses = sanitizeIdArray(cp.enrolledCourses, 200);
+      const cloudBooks = sanitizeIdArray(cp.purchasedBooks, 200);
+      const cloudBatches = sanitizeIdArray(cp.enrolledBatches, 100);
+      if (cloudCourses.length > 0) {
+        user.enrolledCourses = Array.from(new Set([...(user.enrolledCourses || []), ...cloudCourses]));
+        dirty = true;
+      }
+      if (cloudBooks.length > 0) {
+        user.purchasedBooks = Array.from(new Set([...(user.purchasedBooks || []), ...cloudBooks]));
+        dirty = true;
+      }
+      if (cloudBatches.length > 0) {
+        user.enrolledBatches = Array.from(new Set([...(user.enrolledBatches || []), ...cloudBatches]));
+        dirty = true;
+      }
+      if (dirty) saveDB();
     }
 
-    const token = signToken({ userId: user.id, role: user.role, exp: Date.now() + 7 * 24 * 3600 * 1000 });
+    const token = issueUserToken(user);
     res.json({ success: true, token, user: sanitizeUser(user) });
   });
 
@@ -1622,7 +2368,7 @@ async function startServer() {
         user.role = 'Admin';
       }
       saveDB();
-      const token = signToken({ userId: user.id, role: 'Admin', exp: Date.now() + 7 * 24 * 3600 * 1000 });
+      const token = issueUserToken(user);
       addAuditLog(user.name, 'Super Admin authenticated');
       return res.json({ success: true, token, user: sanitizeUser(user) });
     }
@@ -1669,7 +2415,7 @@ async function startServer() {
       }
     }
 
-    const token = signToken({ userId: user.id, role: user.role, exp: Date.now() + 7 * 24 * 3600 * 1000 });
+    const token = issueUserToken(user);
     res.json({ success: true, token, user: sanitizeUser(user) });
   });
 
@@ -1709,7 +2455,7 @@ async function startServer() {
     if (!cleanName || !cleanEmail || !cleanEmail.includes('@')) {
       return res.status(400).json({ success: false, message: 'পূর্ণ নাম এবং সঠিক জিমেইল/ইমেইল দেওয়া বাধ্যতামূলক।' });
     }
-    if (cleanEmail === ADMIN_EMAIL) {
+    if (isAuthorizedAdminEmail(cleanEmail)) {
       return res.status(403).json({
         success: false,
         message: 'এই ইমেইলটি অ্যাডমিন হিসেবে সংরক্ষিত। অনুগ্রহ করে লগইন অপশন ব্যবহার করুন।',
@@ -1803,7 +2549,8 @@ async function startServer() {
         : `New student registered (${newUser.email})`
     );
 
-    const token = signToken({ userId: newUser.id, role: assignedRole, exp: Date.now() + 7 * 24 * 3600 * 1000 });
+    const token = issueUserToken(newUser);
+    broadcastPublicUpdate('profiles', 'registered');
     res.json({
       success: true,
       token,
@@ -1864,7 +2611,7 @@ async function startServer() {
     if (typeof body.mobile === 'string') user.mobile = body.mobile.trim();
     if (typeof body.email === 'string' && body.email.includes('@')) {
       const nextEmail = body.email.trim().toLowerCase();
-      if (nextEmail !== ADMIN_EMAIL || user.role === 'Admin') {
+      if (!isAuthorizedAdminEmail(nextEmail) || user.role === 'Admin') {
         user.email = nextEmail;
       }
     }
@@ -1918,6 +2665,7 @@ async function startServer() {
     }
 
     saveDB();
+    broadcastPublicUpdate('profiles', 'updated');
     res.json({ success: true, user: sanitizeUser(user) });
   });
 
@@ -2091,6 +2839,7 @@ async function startServer() {
     if (!course.title) return res.status(400).json({ success: false, message: 'কোর্সের নাম দিন।' });
     db.courses.unshift(course);
     addAuditLog(user.name, `Created course "${course.title}" (${course.status})`);
+    if (course.status === 'Published') broadcastPublicUpdate('courses', 'created');
     res.json({ success: true, course });
   });
 
@@ -2119,6 +2868,7 @@ async function startServer() {
     if (!book.title) return res.status(400).json({ success: false, message: 'বইয়ের নাম দিন।' });
     db.academicBooks.unshift(book);
     addAuditLog(user.name, `Uploaded academic book "${book.title}" (${sector} · ${book.status})`);
+    if (book.status === 'Published') broadcastPublicUpdate('academic_books', 'created');
     res.json({ success: true, book });
   });
 
@@ -2139,6 +2889,7 @@ async function startServer() {
     if (!exam.title) return res.status(400).json({ success: false, message: 'পরীক্ষার নাম দিন।' });
     db.exams.unshift(exam);
     addAuditLog(user.name, `Created exam "${exam.title}"`);
+    broadcastPublicUpdate('exams', 'created');
     res.json({ success: true, exam });
   });
 
@@ -2181,6 +2932,7 @@ async function startServer() {
       tags,
       author: user.name,
       authorId: user.id,
+      ownerUid: user.ownerUid || user.id,
       authorRole: user.role,
       authorAvatar: user.avatar || '',
       date: new Date().toISOString().split('T')[0],
@@ -2191,6 +2943,7 @@ async function startServer() {
 
     db.posts.unshift(post);
     addAuditLog(user.name, `Published ${type} "${post.title}"`);
+    broadcastPublicUpdate('posts', 'created');
     res.json({ success: true, post });
   });
 
@@ -2211,14 +2964,16 @@ async function startServer() {
 
     const post = db.posts[idx];
     const canDelete =
-      (user.role === 'Admin' && user.email.trim().toLowerCase() === ADMIN_EMAIL) ||
+      (user.role === 'Admin' && isAuthorizedAdminEmail(user.email)) ||
       post.authorId === user.id;
     if (!canDelete) {
       return res.status(403).json({ success: false, message: 'এই পোস্টটি মোছার অনুমতি আপনার নেই।' });
     }
 
     const [removed] = db.posts.splice(idx, 1);
+    markDocDeleted('posts', removed.id);
     addAuditLog(user.name, `Deleted ${removed.type || 'post'} "${removed.title}"`);
+    broadcastPublicUpdate('posts', 'deleted');
     res.json({ success: true });
   });
 
@@ -2236,6 +2991,7 @@ async function startServer() {
       tags: Array.isArray(body.tags) ? body.tags : [],
       author: user.name,
       authorId: user.id,
+      ownerUid: user.ownerUid || user.id,
       authorRole: user.role,
       authorAvatar: user.avatar || '',
       date: new Date().toISOString().split('T')[0],
@@ -2246,6 +3002,7 @@ async function startServer() {
     if (!post.title || !post.content) return res.status(400).json({ success: false, message: 'শিরোনাম ও বিবরণ দিন।' });
     db.posts.unshift(post);
     addAuditLog(user.name, `Published article "${post.title}"`);
+    broadcastPublicUpdate('posts', 'created');
     res.json({ success: true, post });
   });
 
@@ -2520,6 +3277,7 @@ ${persona}
       entertainmentSeries: db.entertainmentSeries || [],
       entertainmentEpisodes: db.entertainmentEpisodes || [],
       entertainmentFeaturedContent: db.entertainmentFeaturedContent || DEFAULT_ENTERTAINMENT_FEATURED,
+      youtubePlaylists: db.youtubePlaylists || [],
     });
   });
 
@@ -2555,6 +3313,7 @@ ${persona}
     sub.updatedAt = new Date().toISOString();
 
     addAuditLog(req.authUser!.name, `Updated skill submission "${sub.title}" (${sub.moderationStatus})`);
+    broadcastPublicUpdate('skills', 'updated');
     res.json({ success: true, submission: enrichSkillSubmissionForPublic(sub) });
   });
 
@@ -2562,7 +3321,9 @@ ${persona}
     const idx = (db.skillSubmissions || []).findIndex((s) => s.id === req.params.id);
     if (idx === -1) return res.status(404).json({ success: false });
     const [removed] = db.skillSubmissions.splice(idx, 1);
+    markDocDeleted('skill_submissions', removed.id);
     addAuditLog(req.authUser!.name, `Deleted skill submission "${removed.title}"`);
+    broadcastPublicUpdate('skills', 'deleted');
     res.json({ success: true });
   });
 
@@ -2591,6 +3352,7 @@ ${persona}
     if (!Array.isArray(db.skillCategories)) db.skillCategories = [];
     db.skillCategories.push(newGroup);
     addAuditLog(req.authUser!.name, `Created skill category "${newGroup.nameBn}"`);
+    broadcastPublicUpdate('skill_categories', 'created');
     res.json({ success: true, category: newGroup, skillCategories: db.skillCategories });
   });
 
@@ -2609,6 +3371,7 @@ ${persona}
       group.skills = body.skills.map((s: any) => sanitizeText(s, 120)).filter(Boolean);
     }
     addAuditLog(req.authUser!.name, `Updated skill category "${group.nameBn}"`);
+    broadcastPublicUpdate('skill_categories', 'updated');
     res.json({ success: true, category: group, skillCategories: db.skillCategories });
   });
 
@@ -2628,6 +3391,7 @@ ${persona}
       }
     }
     addAuditLog(req.authUser!.name, `${status} custom skill request "${reqItem.skillName}"`);
+    broadcastPublicUpdate('skill_categories', 'updated');
     res.json({ success: true, request: reqItem, skillCategories: db.skillCategories });
   });
 
@@ -2778,7 +3542,7 @@ ${persona}
       }
     } else {
       storageUrl = sanitizeMediaValue(body.storageUrl, false);
-      if (!storageUrl || !storageUrl.startsWith('/api/entertainment/media/')) {
+      if (!storageUrl || (!storageUrl.startsWith('/api/entertainment/media/') && !isSafeHttpUrl(storageUrl))) {
         return res.status(400).json({ success: false, message: 'প্রথমে ভিডিও ফাইল আপলোড করুন।' });
       }
       if (!thumbnailUrl) {
@@ -2814,6 +3578,9 @@ ${persona}
     if (!Array.isArray(db.entertainmentVideos)) db.entertainmentVideos = [];
     db.entertainmentVideos.unshift(newVideo);
     addAuditLog(req.authUser!.name, `Published Knowledge & Entertainment video: ${newVideo.title}`);
+    if (newVideo.publishStatus === 'Published') {
+      broadcastPublicUpdate('entertainment', 'created');
+    }
     res.json({ success: true, video: newVideo });
   });
 
@@ -2829,6 +3596,22 @@ ${persona}
     if (typeof body.language === 'string') vid.language = sanitizeText(body.language, 60);
     if (typeof body.subTopic === 'string') vid.subTopic = sanitizeText(body.subTopic, 140);
     if (typeof body.releaseDate === 'string') vid.releaseDate = sanitizeText(body.releaseDate, 30);
+    if (body.videoSource === 'upload' || body.videoSource === 'youtube') {
+      vid.videoSource = body.videoSource;
+    }
+    if (vid.videoSource === 'youtube' && typeof body.youtubeUrl === 'string' && body.youtubeUrl.trim()) {
+      const extracted = extractYouTubeId(body.youtubeUrl.trim());
+      if (extracted) {
+        vid.youtubeUrl = body.youtubeUrl.trim();
+        vid.youtubeVideoId = extracted;
+      }
+    }
+    if (vid.videoSource === 'upload' && typeof body.storageUrl === 'string' && body.storageUrl.trim()) {
+      const safeStorage = sanitizeMediaValue(body.storageUrl, false);
+      if (safeStorage && (safeStorage.startsWith('/api/entertainment/media/') || isSafeHttpUrl(safeStorage))) {
+        vid.storageUrl = safeStorage;
+      }
+    }
     if (typeof body.categoryId === 'string') {
       const cat = (db.entertainmentCategories || []).find((c) => c.id === body.categoryId);
       if (cat) {
@@ -2847,16 +3630,46 @@ ${persona}
     vid.updatedAt = new Date().toISOString();
 
     addAuditLog(req.authUser!.name, `Updated Knowledge & Entertainment video: ${vid.title}`);
+    broadcastPublicUpdate('entertainment', 'updated');
     res.json({ success: true, video: vid });
   });
 
-  // Admin: Delete Video
+  // Admin: Permanent Delete Entertainment Video + Storage File + Orphan References
   app.delete('/api/admin/entertainment/videos/:id', authenticate, requireAdmin, (req: AuthRequest, res) => {
     const idx = (db.entertainmentVideos || []).findIndex((v) => v.id === req.params.id);
-    if (idx === -1) return res.status(404).json({ success: false });
+    if (idx === -1) return res.status(404).json({ success: false, message: 'ভিডিও পাওয়া যায়নি।' });
     const [removed] = db.entertainmentVideos.splice(idx, 1);
-    addAuditLog(req.authUser!.name, `Deleted Knowledge & Entertainment video: ${removed.title}`);
-    res.json({ success: true });
+    markDocDeleted('entertainment_videos', removed.id);
+    deleteLocalMediaFileIfOwned(removed.storageUrl);
+    db.entertainmentWatchHistory = (db.entertainmentWatchHistory || []).filter(
+      (h) => !(h.itemType === 'video' && h.itemId === removed.id)
+    );
+    db.entertainmentBookmarks = (db.entertainmentBookmarks || []).filter(
+      (b) => !(b.itemType === 'video' && b.itemId === removed.id)
+    );
+    if (db.entertainmentFeaturedContent?.heroVideoId === removed.id) {
+      db.entertainmentFeaturedContent.heroVideoId = '';
+      if (db.entertainmentFeaturedContent.heroMode === 'video') {
+        db.entertainmentFeaturedContent.heroMode = 'default';
+      }
+    }
+    if (removed.playlistId && Array.isArray(db.youtubePlaylists)) {
+      const remaining = (db.entertainmentVideos || []).filter((v) => v.playlistId === removed.playlistId).length;
+      if (remaining === 0) {
+        db.youtubePlaylists = db.youtubePlaylists.filter(
+          (p) => !(p.playlistId === removed.playlistId && p.targetSection === 'entertainment')
+        );
+      } else {
+        db.youtubePlaylists.forEach((p) => {
+          if (p.playlistId === removed.playlistId && p.targetSection === 'entertainment') {
+            p.importedCount = remaining;
+          }
+        });
+      }
+    }
+    addAuditLog(req.authUser!.name, `Permanently deleted Knowledge & Entertainment video: ${removed.title}`);
+    broadcastPublicUpdate('entertainment', 'deleted');
+    res.json({ success: true, message: 'ভিডিওটি স্থায়ীভাবে মুছে ফেলা হয়েছে।' });
   });
 
   // Admin: Categories
@@ -2887,6 +3700,7 @@ ${persona}
     if (!Array.isArray(db.entertainmentCategories)) db.entertainmentCategories = [];
     db.entertainmentCategories.push(newCat);
     addAuditLog(req.authUser!.name, `Created entertainment category: ${newCat.nameBn}`);
+    broadcastPublicUpdate('entertainment', 'updated');
     res.json({ success: true, category: newCat, categories: db.entertainmentCategories });
   });
 
@@ -2895,6 +3709,7 @@ ${persona}
     if (idx === -1) return res.status(404).json({ success: false });
     const [removed] = db.entertainmentCategories.splice(idx, 1);
     addAuditLog(req.authUser!.name, `Deleted entertainment category: ${removed.nameBn}`);
+    broadcastPublicUpdate('entertainment', 'deleted');
     res.json({ success: true });
   });
 
@@ -2928,6 +3743,9 @@ ${persona}
     if (!Array.isArray(db.entertainmentSeries)) db.entertainmentSeries = [];
     db.entertainmentSeries.unshift(newSeries);
     addAuditLog(req.authUser!.name, `Created Knowledge Web Series: ${newSeries.title}`);
+    if (newSeries.publishStatus === 'Published') {
+      broadcastPublicUpdate('entertainment', 'created');
+    }
     res.json({ success: true, series: newSeries });
   });
 
@@ -2938,6 +3756,15 @@ ${persona}
     const body = req.body || {};
     if (typeof body.title === 'string' && body.title.trim()) ser.title = sanitizeText(body.title, 220);
     if (typeof body.description === 'string') ser.description = sanitizeText(body.description, 4000);
+    if (typeof body.language === 'string') ser.language = sanitizeText(body.language, 60);
+    if (typeof body.subTopic === 'string') ser.subTopic = sanitizeText(body.subTopic, 140);
+    if (typeof body.categoryId === 'string') {
+      const cat = (db.entertainmentCategories || []).find((c) => c.id === body.categoryId);
+      if (cat) {
+        ser.categoryId = cat.id;
+        ser.categoryName = cat.nameBn;
+      }
+    }
     if (typeof body.coverImage === 'string' && body.coverImage.trim()) {
       const safe = sanitizeMediaValue(body.coverImage, false);
       if (safe) ser.coverImage = safe;
@@ -2948,16 +3775,37 @@ ${persona}
     ser.updatedAt = new Date().toISOString();
 
     addAuditLog(req.authUser!.name, `Updated Knowledge Web Series: ${ser.title}`);
+    broadcastPublicUpdate('entertainment', 'updated');
     res.json({ success: true, series: ser });
   });
 
   app.delete('/api/admin/entertainment/series/:id', authenticate, requireAdmin, (req: AuthRequest, res) => {
     const idx = (db.entertainmentSeries || []).findIndex((s) => s.id === req.params.id);
-    if (idx === -1) return res.status(404).json({ success: false });
+    if (idx === -1) return res.status(404).json({ success: false, message: 'সিরিজ পাওয়া যায়নি।' });
     const [removed] = db.entertainmentSeries.splice(idx, 1);
+    markDocDeleted('entertainment_series', removed.id);
+    const childEpisodes = (db.entertainmentEpisodes || []).filter((e) => e.seriesId === removed.id);
+    const childIds = new Set(childEpisodes.map((e) => e.id));
+    for (const ep of childEpisodes) {
+      markDocDeleted('entertainment_episodes', ep.id);
+      deleteLocalMediaFileIfOwned(ep.storageUrl);
+    }
     db.entertainmentEpisodes = (db.entertainmentEpisodes || []).filter((e) => e.seriesId !== removed.id);
-    addAuditLog(req.authUser!.name, `Deleted Knowledge Web Series: ${removed.title}`);
-    res.json({ success: true });
+    db.entertainmentWatchHistory = (db.entertainmentWatchHistory || []).filter(
+      (h) => h.seriesId !== removed.id && !childIds.has(h.itemId)
+    );
+    db.entertainmentBookmarks = (db.entertainmentBookmarks || []).filter(
+      (b) => b.itemId !== removed.id && !childIds.has(b.itemId)
+    );
+    if (db.entertainmentFeaturedContent?.heroSeriesId === removed.id) {
+      db.entertainmentFeaturedContent.heroSeriesId = '';
+      if (db.entertainmentFeaturedContent.heroMode === 'series') {
+        db.entertainmentFeaturedContent.heroMode = 'default';
+      }
+    }
+    addAuditLog(req.authUser!.name, `Permanently deleted Knowledge Web Series: ${removed.title}`);
+    broadcastPublicUpdate('entertainment', 'deleted');
+    res.json({ success: true, message: 'সিরিজ ও সংশ্লিষ্ট সকল পর্ব স্থায়ীভাবে মুছে ফেলা হয়েছে।' });
   });
 
   // Admin: Episodes CRUD & Reordering
@@ -2989,7 +3837,7 @@ ${persona}
       if (!thumbnailUrl) thumbnailUrl = `https://img.youtube.com/vi/${youtubeVideoId}/hqdefault.jpg`;
     } else {
       storageUrl = sanitizeMediaValue(body.storageUrl, false);
-      if (!storageUrl || !storageUrl.startsWith('/api/entertainment/media/')) {
+      if (!storageUrl || (!storageUrl.startsWith('/api/entertainment/media/') && !isSafeHttpUrl(storageUrl))) {
         return res.status(400).json({ success: false, message: 'প্রথমে ভিডিও ফাইল আপলোড করুন।' });
       }
       if (!thumbnailUrl) thumbnailUrl = ser.coverImage;
@@ -3020,6 +3868,9 @@ ${persona}
     if (!Array.isArray(db.entertainmentEpisodes)) db.entertainmentEpisodes = [];
     db.entertainmentEpisodes.push(newEp);
     addAuditLog(req.authUser!.name, `Added Episode ${episodeNumber} ("${newEp.title}") to series "${ser.title}"`);
+    if (newEp.publishStatus === 'Published') {
+      broadcastPublicUpdate('entertainment', 'created');
+    }
     res.json({ success: true, episode: newEp });
   });
 
@@ -3032,19 +3883,49 @@ ${persona}
     if (typeof body.description === 'string') ep.description = sanitizeText(body.description, 4000);
     if (typeof body.episodeNumber === 'number' && body.episodeNumber >= 1) ep.episodeNumber = Math.floor(body.episodeNumber);
     if (typeof body.duration === 'string') ep.duration = sanitizeText(body.duration, 40);
+    if (typeof body.thumbnailUrl === 'string' && body.thumbnailUrl.trim()) {
+      const safeThumb = sanitizeMediaValue(body.thumbnailUrl, false);
+      if (safeThumb) ep.thumbnailUrl = safeThumb;
+    }
+    if (body.videoSource === 'upload' || body.videoSource === 'youtube') {
+      ep.videoSource = body.videoSource;
+    }
+    if (ep.videoSource === 'youtube' && typeof body.youtubeUrl === 'string' && body.youtubeUrl.trim()) {
+      const extracted = extractYouTubeId(body.youtubeUrl.trim());
+      if (extracted) {
+        ep.youtubeUrl = body.youtubeUrl.trim();
+        ep.youtubeVideoId = extracted;
+      }
+    }
+    if (ep.videoSource === 'upload' && typeof body.storageUrl === 'string' && body.storageUrl.trim()) {
+      const safeStorage = sanitizeMediaValue(body.storageUrl, false);
+      if (safeStorage && (safeStorage.startsWith('/api/entertainment/media/') || isSafeHttpUrl(safeStorage))) {
+        ep.storageUrl = safeStorage;
+      }
+    }
     if (['Published', 'Draft'].includes(body.publishStatus)) ep.publishStatus = body.publishStatus;
     ep.updatedAt = new Date().toISOString();
 
     addAuditLog(req.authUser!.name, `Updated episode "${ep.title}" (#${ep.episodeNumber})`);
+    broadcastPublicUpdate('entertainment', 'updated');
     res.json({ success: true, episode: ep });
   });
 
   app.delete('/api/admin/entertainment/episodes/:id', authenticate, requireAdmin, (req: AuthRequest, res) => {
     const idx = (db.entertainmentEpisodes || []).findIndex((e) => e.id === req.params.id);
-    if (idx === -1) return res.status(404).json({ success: false });
+    if (idx === -1) return res.status(404).json({ success: false, message: 'পর্ব পাওয়া যায়নি।' });
     const [removed] = db.entertainmentEpisodes.splice(idx, 1);
-    addAuditLog(req.authUser!.name, `Deleted episode "${removed.title}"`);
-    res.json({ success: true });
+    markDocDeleted('entertainment_episodes', removed.id);
+    deleteLocalMediaFileIfOwned(removed.storageUrl);
+    db.entertainmentWatchHistory = (db.entertainmentWatchHistory || []).filter(
+      (h) => !(h.itemType === 'episode' && h.itemId === removed.id)
+    );
+    db.entertainmentBookmarks = (db.entertainmentBookmarks || []).filter(
+      (b) => !(b.itemType === 'episode' && b.itemId === removed.id)
+    );
+    addAuditLog(req.authUser!.name, `Permanently deleted episode "${removed.title}"`);
+    broadcastPublicUpdate('entertainment', 'deleted');
+    res.json({ success: true, message: 'পর্বটি স্থায়ীভাবে মুছে ফেলা হয়েছে।' });
   });
 
   // Admin: Hero Featured Content Config
@@ -3061,6 +3942,7 @@ ${persona}
         sanitizeMediaValue(body.customBackdropUrl, false) || DEFAULT_ENTERTAINMENT_FEATURED.customBackdropUrl,
     };
     addAuditLog(req.authUser!.name, `Updated Knowledge & Entertainment Hero Featured Content (${heroMode})`);
+    broadcastPublicUpdate('entertainment', 'updated');
     res.json({ success: true, featuredContent: db.entertainmentFeaturedContent });
   });
 
@@ -3084,6 +3966,7 @@ ${persona}
       femaleTeacherAvatar: sanitizeMediaValue(body.femaleTeacherAvatar, false) || db.academySettings.femaleTeacherAvatar,
     });
     addAuditLog(req.authUser!.name, 'Updated Academy Settings & Contact Info');
+    broadcastPublicUpdate('settings', 'updated');
     res.json({ success: true, academySettings: db.academySettings });
   });
 
@@ -3094,7 +3977,7 @@ ${persona}
     if (!['Student', 'Teacher', 'Admin'].includes(role)) {
       return res.status(400).json({ success: false, message: 'Invalid role' });
     }
-    if (target.email.toLowerCase() === ADMIN_EMAIL && role !== 'Admin') {
+    if (isAuthorizedAdminEmail(target.email) && role !== 'Admin') {
       return res.status(400).json({ success: false, message: 'Super Admin role cannot be downgraded.' });
     }
     target.role = role;
@@ -3103,6 +3986,7 @@ ${persona}
       if (!target.designation) target.designation = 'Academy Instructor';
     }
     addAuditLog(req.authUser!.name, `Changed role for ${target.name} (${target.email}) to ${role}`);
+    broadcastPublicUpdate('profiles', 'updated');
     res.json({ success: true, user: sanitizeUser(target) });
   });
 
@@ -3137,6 +4021,7 @@ ${persona}
     };
     db.readerBooks.unshift(newBook);
     addAuditLog(req.authUser!.name, `Published reader book "${newBook.title}" by ${newBook.author}`);
+    broadcastPublicUpdate('reader_books', 'created');
     res.json({ success: true, book: newBook });
   });
 
@@ -3157,15 +4042,23 @@ ${persona}
     if (typeof body.description === 'string') book.description = body.description.trim();
     if (typeof body.cover === 'string') book.cover = sanitizeMediaValue(body.cover, false) || book.cover;
     addAuditLog(req.authUser!.name, `Updated reader book "${book.title}"`);
+    broadcastPublicUpdate('reader_books', 'updated');
     res.json({ success: true, book });
   });
 
   app.delete('/api/admin/reader-books/:id', authenticate, requireAdmin, (req: AuthRequest, res) => {
     const idx = db.readerBooks.findIndex((b) => b.id === req.params.id);
-    if (idx === -1) return res.status(404).json({ success: false, message: 'Book not found' });
+    if (idx === -1) return res.status(404).json({ success: false, message: 'বই পাওয়া যায়নি।' });
     const [removed] = db.readerBooks.splice(idx, 1);
-    addAuditLog(req.authUser!.name, `Removed reader book "${removed.title}"`);
-    res.json({ success: true });
+    markDocDeleted('reader_books', removed.id);
+    for (const user of db.users) {
+      if (Array.isArray(user.purchasedBooks) && user.purchasedBooks.includes(removed.id)) {
+        user.purchasedBooks = user.purchasedBooks.filter((bid) => bid !== removed.id);
+      }
+    }
+    addAuditLog(req.authUser!.name, `Permanently deleted reader book "${removed.title}"`);
+    broadcastPublicUpdate('reader_books', 'deleted');
+    res.json({ success: true, message: 'বইটি স্থায়ীভাবে মুছে ফেলা হয়েছে।' });
   });
 
   // Admin: Free Educational Resources
@@ -3185,12 +4078,15 @@ ${persona}
     if (!resource.title) return res.status(400).json({ success: false, message: 'রিসোর্সের নাম দিন।' });
     db.resources.unshift(resource);
     addAuditLog(req.authUser!.name, `Published free resource "${resource.title}"`);
+    broadcastPublicUpdate('resources', 'created');
     res.json({ success: true, resource });
   });
 
   app.delete('/api/admin/resources/:id', authenticate, requireAdmin, (req: AuthRequest, res) => {
+    markDocDeleted('resources', req.params.id);
     db.resources = db.resources.filter((r) => r.id !== req.params.id);
     saveDB();
+    broadcastPublicUpdate('resources', 'deleted');
     res.json({ success: true });
   });
 
@@ -3210,12 +4106,15 @@ ${persona}
     }
     db.offlineBranches.push(branch);
     addAuditLog(req.authUser!.name, `Added offline branch "${branch.name}"`);
+    broadcastPublicUpdate('offline_branches', 'created');
     res.json({ success: true, branch });
   });
 
   app.delete('/api/admin/offline-branches/:id', authenticate, requireAdmin, (req: AuthRequest, res) => {
+    markDocDeleted('offline_branches', req.params.id);
     db.offlineBranches = db.offlineBranches.filter((b) => b.id !== req.params.id);
     saveDB();
+    broadcastPublicUpdate('offline_branches', 'deleted');
     res.json({ success: true });
   });
 
@@ -3236,12 +4135,15 @@ ${persona}
     if (!batch.name) return res.status(400).json({ success: false, message: 'ব্যাচের নাম দিন।' });
     db.offlineBatches.push(batch);
     addAuditLog(req.authUser!.name, `Created offline batch "${batch.name}"`);
+    broadcastPublicUpdate('offline_batches', 'created');
     res.json({ success: true, batch });
   });
 
   app.delete('/api/admin/offline-batches/:id', authenticate, requireAdmin, (req: AuthRequest, res) => {
+    markDocDeleted('offline_batches', req.params.id);
     db.offlineBatches = db.offlineBatches.filter((b) => b.id !== req.params.id);
     saveDB();
+    broadcastPublicUpdate('offline_batches', 'deleted');
     res.json({ success: true });
   });
 
@@ -3251,6 +4153,7 @@ ${persona}
     if (!course) return res.status(404).json({ success: false, message: 'কোর্স পাওয়া যায়নি।' });
     course.status = req.body?.status === 'Rejected' ? 'Rejected' : 'Published';
     addAuditLog(req.authUser!.name, `Course "${course.title}" marked as ${course.status}`);
+    broadcastPublicUpdate('courses', 'updated');
     res.json({ success: true, course });
   });
 
@@ -3258,7 +4161,9 @@ ${persona}
     const idx = db.courses.findIndex((c) => c.id === req.params.id);
     if (idx === -1) return res.status(404).json({ success: false, message: 'কোর্স পাওয়া যায়নি।' });
     const [removed] = db.courses.splice(idx, 1);
+    markDocDeleted('courses', removed.id);
     addAuditLog(req.authUser!.name, `Deleted course "${removed.title}"`);
+    broadcastPublicUpdate('courses', 'deleted');
     res.json({ success: true });
   });
 
@@ -3267,6 +4172,7 @@ ${persona}
     if (!book) return res.status(404).json({ success: false, message: 'বই পাওয়া যায়নি।' });
     book.status = req.body?.status === 'Rejected' ? 'Rejected' : 'Published';
     addAuditLog(req.authUser!.name, `Academic book "${book.title}" marked as ${book.status}`);
+    broadcastPublicUpdate('academic_books', 'updated');
     res.json({ success: true, book });
   });
 
@@ -3274,15 +4180,24 @@ ${persona}
     const idx = db.academicBooks.findIndex((b) => b.id === req.params.id);
     if (idx === -1) return res.status(404).json({ success: false, message: 'বই পাওয়া যায়নি।' });
     const [removed] = db.academicBooks.splice(idx, 1);
-    addAuditLog(req.authUser!.name, `Deleted academic book "${removed.title}"`);
-    res.json({ success: true });
+    markDocDeleted('academic_books', removed.id);
+    for (const user of db.users) {
+      if (Array.isArray(user.purchasedBooks) && user.purchasedBooks.includes(removed.id)) {
+        user.purchasedBooks = user.purchasedBooks.filter((bid) => bid !== removed.id);
+      }
+    }
+    addAuditLog(req.authUser!.name, `Permanently deleted academic book "${removed.title}"`);
+    broadcastPublicUpdate('academic_books', 'deleted');
+    res.json({ success: true, message: 'একাডেমিক বইটি স্থায়ীভাবে মুছে ফেলা হয়েছে।' });
   });
 
   app.delete('/api/admin/exams/:id', authenticate, requireAdmin, (req: AuthRequest, res) => {
     const idx = db.exams.findIndex((ex) => ex.id === req.params.id);
     if (idx === -1) return res.status(404).json({ success: false, message: 'পরীক্ষা পাওয়া যায়নি।' });
     const [removed] = db.exams.splice(idx, 1);
+    markDocDeleted('exams', removed.id);
     addAuditLog(req.authUser!.name, `Deleted exam "${removed.title}"`);
+    broadcastPublicUpdate('exams', 'deleted');
     res.json({ success: true });
   });
 
@@ -3322,6 +4237,7 @@ ${persona}
     };
     db.notifications.unshift(notif);
     addAuditLog(req.authUser!.name, `Sent notification "${notif.title}"`);
+    if (notif.audience === 'All' || !notif.audience) broadcastPublicUpdate('notifications', 'created');
     res.json({ success: true, notification: notif });
   });
 
@@ -3329,7 +4245,9 @@ ${persona}
     const idx = db.notifications.findIndex((n) => n.id === req.params.id);
     if (idx === -1) return res.status(404).json({ success: false, message: 'নোটিফিকেশন পাওয়া যায়নি।' });
     const [removed] = db.notifications.splice(idx, 1);
+    markDocDeleted('notifications', removed.id);
     addAuditLog(req.authUser!.name, `Deleted notification "${removed.title}"`);
+    broadcastPublicUpdate('notifications', 'deleted');
     res.json({ success: true });
   });
 
@@ -3366,12 +4284,22 @@ ${persona}
       if (replaceMode) return incomingTyped;
       const map = new Map<string, T>();
       for (const item of existing) map.set(item.id, item);
-      for (const item of incomingTyped) map.set(item.id, item);
+      for (const item of incomingTyped) {
+        const prev = map.get(item.id);
+        map.set(item.id, prev ? { ...prev, ...item } : item);
+      }
       return Array.from(map.values());
     };
 
     if (body.academySettings && typeof body.academySettings === 'object') {
-      db.academySettings = { ...db.academySettings, ...body.academySettings };
+      const incomingSettings = { ...body.academySettings };
+      if (
+        !incomingSettings.heroCover ||
+        incomingSettings.heroCover === '/assets/aistudio/file_00000000e1fc8211bd15289d39549a91_e70c6c8b.png'
+      ) {
+        incomingSettings.heroCover = db.academySettings.heroCover || '/assets/aistudio/________________e6daf52f.png';
+      }
+      db.academySettings = { ...db.academySettings, ...incomingSettings };
     }
     if (body.entertainmentFeaturedContent && typeof body.entertainmentFeaturedContent === 'object') {
       db.entertainmentFeaturedContent = {
@@ -3397,6 +4325,7 @@ ${persona}
     db.entertainmentVideos = mergeById(db.entertainmentVideos || [], body.entertainmentVideos);
     db.entertainmentSeries = mergeById(db.entertainmentSeries || [], body.entertainmentSeries);
     db.entertainmentEpisodes = mergeById(db.entertainmentEpisodes || [], body.entertainmentEpisodes);
+    db.youtubePlaylists = mergeById(db.youtubePlaylists || [], body.youtubePlaylists);
 
     if (Array.isArray(body.skillCategories) && body.skillCategories.length > 0) {
       db.skillCategories = mergeById(db.skillCategories || [], body.skillCategories);
@@ -3544,9 +4473,9 @@ ${persona}
           skills: Array.isArray(u.skills) ? u.skills : (prev?.skills || []),
           achievements: Array.isArray(u.achievements) ? u.achievements : (prev?.achievements || []),
           subjects: Array.isArray(u.subjects) ? u.subjects : prev?.subjects,
-          enrolledCourses: Array.isArray(u.enrolledCourses) ? u.enrolledCourses : (prev?.enrolledCourses || []),
-          purchasedBooks: Array.isArray(u.purchasedBooks) ? u.purchasedBooks : (prev?.purchasedBooks || []),
-          enrolledBatches: Array.isArray(u.enrolledBatches) ? u.enrolledBatches : (prev?.enrolledBatches || []),
+          enrolledCourses: Array.from(new Set([...(prev?.enrolledCourses || []), ...(Array.isArray(u.enrolledCourses) ? u.enrolledCourses : [])])),
+          purchasedBooks: Array.from(new Set([...(prev?.purchasedBooks || []), ...(Array.isArray(u.purchasedBooks) ? u.purchasedBooks : [])])),
+          enrolledBatches: Array.from(new Set([...(prev?.enrolledBatches || []), ...(Array.isArray(u.enrolledBatches) ? u.enrolledBatches : [])])),
           privacy: normalizedPrivacy,
           role: isAuthAdmin ? 'Admin' : u.role === 'Teacher' ? 'Teacher' : 'Student',
           passwordHash: prev?.passwordHash,
@@ -3557,6 +4486,7 @@ ${persona}
 
     saveDB();
     addAuditLog(req.authUser!.name, `Restored academy data from ${replaceMode ? 'backup' : 'cloud'} snapshot`);
+    broadcastPublicUpdate('all', 'restored');
     res.json({ success: true, message: 'সকল তথ্য সফলভাবে পুনরুদ্ধার হয়েছে!' });
   });
 
@@ -3598,12 +4528,689 @@ ${persona}
     if (!Array.isArray(db.videoClasses)) db.videoClasses = [];
     db.videoClasses.unshift(videoClass);
     addAuditLog(req.authUser!.name, `Added important video class "${videoClass.title}"`);
+    broadcastPublicUpdate('video_classes', 'created');
     res.json({ success: true, videoClass });
   });
 
   app.delete('/api/admin/video-classes/:id', authenticate, requireAdmin, (req: AuthRequest, res) => {
-    db.videoClasses = (db.videoClasses || []).filter((v) => v.id !== req.params.id);
-    saveDB();
+    const idx = (db.videoClasses || []).findIndex((v) => v.id === req.params.id);
+    if (idx === -1) return res.status(404).json({ success: false, message: 'ভিডিও ক্লাস পাওয়া যায়নি।' });
+    const [removed] = db.videoClasses.splice(idx, 1);
+    markDocDeleted('video_classes', removed.id);
+    if (removed.playlistId && Array.isArray(db.youtubePlaylists)) {
+      const remaining = (db.videoClasses || []).filter((v) => v.playlistId === removed.playlistId).length;
+      if (remaining === 0) {
+        db.youtubePlaylists = db.youtubePlaylists.filter(
+          (p) => !(p.playlistId === removed.playlistId && p.targetSection === 'video-classes')
+        );
+      } else {
+        db.youtubePlaylists.forEach((p) => {
+          if (p.playlistId === removed.playlistId && p.targetSection === 'video-classes') {
+            p.importedCount = remaining;
+          }
+        });
+      }
+    }
+    addAuditLog(req.authUser!.name, `Permanently deleted video class "${removed.title}"`);
+    broadcastPublicUpdate('video_classes', 'deleted');
+    res.json({ success: true, message: 'ভিডিও ক্লাসটি স্থায়ীভাবে মুছে ফেলা হয়েছে।' });
+  });
+
+  // Admin: YouTube Playlist Fetch (Paginated YouTube Data API v3 + safe canonical public fallback)
+  app.post('/api/admin/youtube/fetch-playlist', authenticate, requireAdmin, async (req: AuthRequest, res) => {
+    const playlistUrl = String(req.body?.playlistUrl || '').trim();
+    const targetSection = req.body?.targetSection === 'entertainment' ? 'entertainment' : 'video-classes';
+    const playlistId = extractYouTubePlaylistId(playlistUrl);
+    if (!playlistId) {
+      return res.status(400).json({
+        success: false,
+        message: 'সঠিক YouTube Playlist লিংক অথবা Playlist ID (যেমন: ...?list=PL...) দিন।',
+      });
+    }
+
+    const existingVideoIds = new Set<string>(
+      targetSection === 'entertainment'
+        ? (db.entertainmentVideos || []).map((v) => String(v.youtubeVideoId || '')).filter(Boolean)
+        : (db.videoClasses || []).map((v) => String(v.videoId || '')).filter(Boolean)
+    );
+
+    const apiKey = (process.env.YOUTUBE_API_KEY || '').trim();
+
+    if (apiKey) {
+      try {
+        const metaUrl = `https://www.googleapis.com/youtube/v3/playlists?part=snippet,contentDetails&id=${encodeURIComponent(playlistId)}&key=${encodeURIComponent(apiKey)}`;
+        const metaResp = await fetch(metaUrl);
+        const metaJson: any = await metaResp.json().catch(() => ({}));
+
+        if (!metaResp.ok) {
+          const reason = metaJson?.error?.errors?.[0]?.reason || '';
+          if (reason === 'quotaExceeded' || reason === 'dailyLimitExceeded') {
+            return res.status(429).json({
+              success: false,
+              message: 'YouTube Data API-এর দৈনিক কোটা শেষ হয়ে গেছে। অনুগ্রহ করে পরে চেষ্টা করুন।',
+            });
+          }
+          if (reason === 'keyInvalid' || reason === 'accessNotConfigured') {
+            return res.status(403).json({
+              success: false,
+              message: 'YouTube Data API Key সঠিক নয় বা সক্রিয় করা হয়নি।',
+            });
+          }
+          return res.status(metaResp.status).json({
+            success: false,
+            message: metaJson?.error?.message || 'YouTube প্লেলিস্টের তথ্য আনা যায়নি।',
+          });
+        }
+
+        const playlistObj = Array.isArray(metaJson?.items) ? metaJson.items[0] : null;
+        if (!playlistObj) {
+          return res.status(404).json({
+            success: false,
+            message: 'প্লেলিস্টটি পাওয়া যায়নি অথবা এটি Private / Unlisted অবস্থায় রয়েছে।',
+          });
+        }
+
+        const playlistTitle = sanitizeText(playlistObj.snippet?.title || 'YouTube Playlist', 240);
+        const channelTitle = sanitizeText(playlistObj.snippet?.channelTitle || '', 160);
+        const playlistThumb =
+          playlistObj.snippet?.thumbnails?.high?.url ||
+          playlistObj.snippet?.thumbnails?.medium?.url ||
+          playlistObj.snippet?.thumbnails?.default?.url ||
+          '';
+
+        const rawItems: any[] = [];
+        let pageToken: string | undefined = '';
+        let pageCount = 0;
+        const MAX_PAGES = 40; // supports up to 2,000 videos per playlist safely
+
+        while (pageToken !== undefined && pageCount < MAX_PAGES) {
+          pageCount += 1;
+          const itemsUrl = `https://www.googleapis.com/youtube/v3/playlistItems?part=snippet,contentDetails,status&maxResults=50&playlistId=${encodeURIComponent(playlistId)}&key=${encodeURIComponent(apiKey)}${pageToken ? `&pageToken=${encodeURIComponent(pageToken)}` : ''}`;
+          const itemsResp = await fetch(itemsUrl);
+          const itemsJson: any = await itemsResp.json().catch(() => ({}));
+          if (!itemsResp.ok) {
+            const reason = itemsJson?.error?.errors?.[0]?.reason || '';
+            if (reason === 'quotaExceeded' || reason === 'dailyLimitExceeded') {
+              return res.status(429).json({
+                success: false,
+                message: 'প্লেলিস্ট পড়ার সময় YouTube API কোটা শেষ হয়ে গেছে।',
+              });
+            }
+            return res.status(itemsResp.status).json({
+              success: false,
+              message: itemsJson?.error?.message || 'প্লেলিস্টের ভিডিও তালিকা আনা ব্যর্থ হয়েছে।',
+            });
+          }
+
+          if (Array.isArray(itemsJson?.items)) {
+            rawItems.push(...itemsJson.items);
+          }
+          pageToken = typeof itemsJson?.nextPageToken === 'string' && itemsJson.nextPageToken
+            ? itemsJson.nextPageToken
+            : undefined;
+        }
+
+        const candidateIds = Array.from(
+          new Set(
+            rawItems
+              .map((it) => String(it?.contentDetails?.videoId || it?.snippet?.resourceId?.videoId || '').trim())
+              .filter((vid) => /^[a-zA-Z0-9_-]{6,20}$/.test(vid))
+          )
+        );
+
+        const videoDetailsMap = new Map<string, any>();
+        for (let i = 0; i < candidateIds.length; i += 50) {
+          const batch = candidateIds.slice(i, i + 50);
+          const vidUrl = `https://www.googleapis.com/youtube/v3/videos?part=contentDetails,snippet,status&id=${encodeURIComponent(batch.join(','))}&key=${encodeURIComponent(apiKey)}`;
+          const vidResp = await fetch(vidUrl);
+          if (vidResp.ok) {
+            const vidJson: any = await vidResp.json().catch(() => ({}));
+            if (Array.isArray(vidJson?.items)) {
+              for (const v of vidJson.items) {
+                if (v?.id) videoDetailsMap.set(String(v.id), v);
+              }
+            }
+          }
+        }
+
+        const mappedVideos = rawItems.map((it, idx) => {
+          const vid = String(it?.contentDetails?.videoId || it?.snippet?.resourceId?.videoId || '').trim();
+          const rawTitle = String(it?.snippet?.title || '').trim();
+          const rawPrivacy = String(it?.status?.privacyStatus || '').toLowerCase();
+          const detail = vid ? videoDetailsMap.get(vid) : null;
+          const detailPrivacy = String(detail?.status?.privacyStatus || rawPrivacy).toLowerCase();
+
+          let availability: 'available' | 'private' | 'deleted' | 'unavailable' = 'available';
+          if (!vid || rawTitle === 'Deleted video') {
+            availability = 'deleted';
+          } else if (rawTitle === 'Private video' || rawPrivacy === 'private' || detailPrivacy === 'private') {
+            availability = 'private';
+          } else if (rawPrivacy === 'privacyStatusUnspecified' || !detail) {
+            availability = 'unavailable';
+          }
+
+          const thumb =
+            detail?.snippet?.thumbnails?.high?.url ||
+            detail?.snippet?.thumbnails?.medium?.url ||
+            it?.snippet?.thumbnails?.high?.url ||
+            it?.snippet?.thumbnails?.medium?.url ||
+            (vid ? `https://img.youtube.com/vi/${vid}/hqdefault.jpg` : '');
+
+          const duration = parseIsoDurationToDisplay(detail?.contentDetails?.duration || '');
+          const cleanTitle =
+            availability === 'deleted'
+              ? 'Deleted Video (মুছে ফেলা ভিডিও)'
+              : availability === 'private'
+              ? 'Private Video (ব্যক্তিগত ভিডিও)'
+              : sanitizeText(detail?.snippet?.title || rawTitle || `Video #${idx + 1}`, 240);
+
+          const order = typeof it?.snippet?.position === 'number' ? it.snippet.position + 1 : idx + 1;
+          return {
+            videoId: vid || `unavailable-${idx + 1}`,
+            youtubeUrl: vid ? `https://www.youtube.com/watch?v=${vid}` : '',
+            title: cleanTitle,
+            description: sanitizeText(detail?.snippet?.description || it?.snippet?.description || '', 1500),
+            thumbnail: isSafeHttpUrl(thumb) ? thumb : '',
+            duration,
+            channelTitle: sanitizeText(detail?.snippet?.channelTitle || it?.snippet?.videoOwnerChannelTitle || channelTitle, 160),
+            originalOrder: order,
+            availability,
+            alreadyImported: Boolean(vid && existingVideoIds.has(vid)),
+          };
+        });
+
+        mappedVideos.sort((a, b) => a.originalOrder - b.originalOrder);
+
+        return res.json({
+          success: true,
+          apiMode: 'youtube_data_api',
+          playlistId,
+          playlistTitle,
+          channelTitle,
+          thumbnail: isSafeHttpUrl(playlistThumb) ? playlistThumb : (mappedVideos.find((v) => v.thumbnail)?.thumbnail || ''),
+          youtubeUrl: `https://www.youtube.com/playlist?list=${playlistId}`,
+          totalCount: mappedVideos.length,
+          videos: mappedVideos,
+        });
+      } catch {
+        return res.status(502).json({
+          success: false,
+          message: 'YouTube Data API-এর সাথে সংযোগ করা যায়নি। কিছুক্ষণ পর আবার চেষ্টা করুন।',
+        });
+      }
+    }
+
+    // Resilient canonical public fallback when YOUTUBE_API_KEY is not yet configured in environment
+    try {
+      const canonicalUrl = `https://www.youtube.com/playlist?list=${encodeURIComponent(playlistId)}`;
+      const pageResp = await fetch(canonicalUrl, {
+        headers: {
+          'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+          'Accept-Language': 'en-US,en;q=0.9,bn;q=0.8',
+        },
+      });
+      if (!pageResp.ok) {
+        return res.status(404).json({
+          success: false,
+          message: 'YouTube প্লেলিস্টটি লোড করা যায়নি। প্লেলিস্টটি Public কি না যাচাই করুন অথবা সার্ভার সেটিংসে YouTube API Key যুক্ত করুন।',
+        });
+      }
+      const html = await pageResp.text();
+      const dataMatch = html.match(/var\s+ytInitialData\s*=\s*(\{[\s\S]*?\});\s*<\/script>/);
+      if (!dataMatch) {
+        return res.status(400).json({
+          success: false,
+          message: 'প্লেলিস্টের ডেটা শনাক্ত করা যায়নি। অনুগ্রহ করে সঠিক Public YouTube Playlist লিংক দিন অথবা YOUTUBE_API_KEY যুক্ত করুন।',
+        });
+      }
+
+      let initialData: any = null;
+      try {
+        initialData = JSON.parse(dataMatch[1]);
+      } catch {
+        initialData = null;
+      }
+
+      const legacyHeader =
+        initialData?.header?.playlistHeaderRenderer ||
+        initialData?.metadata?.playlistMetadataRenderer ||
+        {};
+      const pageHeaderVM = initialData?.header?.pageHeaderRenderer?.content?.pageHeaderViewModel || {};
+      const playlistTitle = sanitizeText(
+        legacyHeader?.title?.simpleText ||
+          legacyHeader?.title ||
+          pageHeaderVM?.title?.dynamicTextViewModel?.text?.content ||
+          initialData?.header?.pageHeaderRenderer?.pageTitle ||
+          'YouTube Playlist',
+        240
+      );
+
+      let fallbackChannel = legacyHeader?.ownerText?.runs?.[0]?.text || '';
+      if (!fallbackChannel) {
+        const headerMetaRows = pageHeaderVM?.metadata?.contentMetadataViewModel?.metadataRows || [];
+        for (const row of headerMetaRows) {
+          for (const part of row?.metadataParts || []) {
+            const rawAvatarText = part?.avatarStack?.avatarStackViewModel?.text?.content;
+            if (typeof rawAvatarText === 'string' && rawAvatarText.trim()) {
+              fallbackChannel = rawAvatarText.replace(/^by\s+/i, '').trim();
+              break;
+            }
+          }
+          if (fallbackChannel) break;
+        }
+      }
+      const channelTitle = sanitizeText(fallbackChannel, 160);
+
+      const apiKeyMatch = html.match(/"INNERTUBE_API_KEY":"([^"]+)"/);
+      const innertubeKey = apiKeyMatch ? apiKeyMatch[1] : '';
+      const clientVerMatch = html.match(/"clientVersion":"([^"]+)"/);
+      const innertubeClientVer = clientVerMatch ? clientVerMatch[1] : '2.20241101.00.00';
+      const visitorMatch = html.match(/"visitorData":"([^"]+)"/);
+      const visitorData = visitorMatch ? visitorMatch[1] : '';
+
+      const sectionContents =
+        initialData?.contents?.twoColumnBrowseResultsRenderer?.tabs?.[0]?.tabRenderer?.content
+          ?.sectionListRenderer?.contents || [];
+      const itemSectionContents = sectionContents?.[0]?.itemSectionRenderer?.contents || [];
+      const legacyPlaylistContents = itemSectionContents?.[0]?.playlistVideoListRenderer?.contents || [];
+      const initialList =
+        Array.isArray(legacyPlaylistContents) && legacyPlaylistContents.length > 0
+          ? legacyPlaylistContents
+          : Array.isArray(itemSectionContents)
+          ? itemSectionContents
+          : [];
+
+      type CollectedEntry =
+        | { kind: 'legacy'; data: any }
+        | { kind: 'lockup'; data: any };
+
+      const collectedEntries: CollectedEntry[] = [];
+      let continuationToken: string | null = null;
+
+      const collectFromList = (list: any[]) => {
+        continuationToken = null;
+        for (const item of list) {
+          if (item?.playlistVideoRenderer) {
+            collectedEntries.push({ kind: 'legacy', data: item.playlistVideoRenderer });
+          } else if (item?.lockupViewModel) {
+            collectedEntries.push({ kind: 'lockup', data: item.lockupViewModel });
+          } else if (item?.continuationItemRenderer?.continuationEndpoint?.continuationCommand?.token) {
+            continuationToken = item.continuationItemRenderer.continuationEndpoint.continuationCommand.token;
+          } else if (item?.continuationItemViewModel?.continuationCommand?.innertubeCommand?.continuationCommand?.token) {
+            continuationToken = item.continuationItemViewModel.continuationCommand.innertubeCommand.continuationCommand.token;
+          }
+        }
+      };
+
+      collectFromList(initialList);
+
+      // Paginate through continuation tokens (max 20 pages = ~2000 videos)
+      let contPages = 0;
+      while (continuationToken && innertubeKey && contPages < 20) {
+        contPages += 1;
+        try {
+          const contResp = await fetch(
+            `https://www.youtube.com/youtubei/v1/browse?key=${encodeURIComponent(innertubeKey)}`,
+            {
+              method: 'POST',
+              headers: {
+                'Content-Type': 'application/json',
+                Origin: 'https://www.youtube.com',
+                'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+              },
+              body: JSON.stringify({
+                context: {
+                  client: {
+                    clientName: 'WEB',
+                    clientVersion: innertubeClientVer,
+                    ...(visitorData ? { visitorData } : {}),
+                  },
+                },
+                continuation: continuationToken,
+              }),
+            }
+          );
+          if (!contResp.ok) break;
+          const contJson: any = await contResp.json().catch(() => null);
+          const nextItems =
+            contJson?.onResponseReceivedActions?.[0]?.appendContinuationItemsAction?.continuationItems || [];
+          if (!Array.isArray(nextItems) || nextItems.length === 0) break;
+          collectFromList(nextItems);
+        } catch {
+          break;
+        }
+      }
+
+      if (collectedEntries.length === 0) {
+        return res.status(404).json({
+          success: false,
+          message: 'এই প্লেলিস্টে কোনো পাবলিক ভিডিও পাওয়া যায়নি অথবা এটি Private করা আছে।',
+        });
+      }
+
+      const extractBadgeText = (node: any): string => {
+        if (!node || typeof node !== 'object') return '';
+        if (typeof node.text === 'string' && /^\d{1,2}(:\d{2}){1,2}$/.test(node.text.trim())) {
+          return node.text.trim();
+        }
+        if (Array.isArray(node)) {
+          for (const el of node) {
+            const found = extractBadgeText(el);
+            if (found) return found;
+          }
+        } else {
+          for (const val of Object.values(node)) {
+            const found = extractBadgeText(val);
+            if (found) return found;
+          }
+        }
+        return '';
+      };
+
+      const mappedVideos = collectedEntries.map((entry, idx) => {
+        if (entry.kind === 'legacy') {
+          const r = entry.data;
+          const vid = String(r?.videoId || '').trim();
+          const titleRuns = r?.title?.runs?.map((t: any) => t?.text || '').join('') || r?.title?.simpleText || '';
+          const rawTitle = String(titleRuns || '').trim();
+          const isPlayable = r?.isPlayable !== false;
+          let availability: 'available' | 'private' | 'deleted' | 'unavailable' = 'available';
+          if (!vid || rawTitle === '[Deleted video]' || rawTitle === 'Deleted video') {
+            availability = 'deleted';
+          } else if (rawTitle === '[Private video]' || rawTitle === 'Private video') {
+            availability = 'private';
+          } else if (!isPlayable) {
+            availability = 'unavailable';
+          }
+
+          const thumbs = r?.thumbnail?.thumbnails;
+          const rawThumb = Array.isArray(thumbs) && thumbs.length > 0 ? thumbs[thumbs.length - 1]?.url : '';
+          const thumb = isSafeHttpUrl(rawThumb)
+            ? rawThumb
+            : vid
+            ? `https://img.youtube.com/vi/${vid}/hqdefault.jpg`
+            : '';
+          const duration = sanitizeText(r?.lengthText?.simpleText || '', 40);
+          const ownerChannel = sanitizeText(r?.shortBylineText?.runs?.[0]?.text || channelTitle, 160);
+          const orderText = parseInt(String(r?.index?.simpleText || idx + 1), 10);
+          const originalOrder = Number.isFinite(orderText) && orderText > 0 ? orderText : idx + 1;
+
+          return {
+            videoId: vid || `unavailable-${idx + 1}`,
+            youtubeUrl: vid ? `https://www.youtube.com/watch?v=${vid}` : '',
+            title:
+              availability === 'deleted'
+                ? 'Deleted Video (মুছে ফেলা ভিডিও)'
+                : availability === 'private'
+                ? 'Private Video (ব্যক্তিগত ভিডিও)'
+                : sanitizeText(rawTitle || `Video #${originalOrder}`, 240),
+            description: '',
+            thumbnail: thumb,
+            duration,
+            channelTitle: ownerChannel,
+            originalOrder,
+            availability,
+            alreadyImported: Boolean(vid && existingVideoIds.has(vid)),
+          };
+        }
+
+        // Modern lockupViewModel structure
+        const lv = entry.data;
+        const watchEp = lv?.rendererContext?.commandContext?.onTap?.innertubeCommand?.watchEndpoint;
+        const vid = String(lv?.contentId || watchEp?.videoId || '').trim();
+        const rawTitle = String(
+          lv?.metadata?.lockupMetadataViewModel?.title?.content ||
+            lv?.rendererContext?.accessibilityContext?.label ||
+            ''
+        ).trim();
+        let availability: 'available' | 'private' | 'deleted' | 'unavailable' = 'available';
+        if (!vid || rawTitle === '[Deleted video]' || rawTitle === 'Deleted video') {
+          availability = 'deleted';
+        } else if (rawTitle === '[Private video]' || rawTitle === 'Private video') {
+          availability = 'private';
+        }
+
+        const thumbSources = lv?.contentImage?.thumbnailViewModel?.image?.sources;
+        const rawThumb =
+          Array.isArray(thumbSources) && thumbSources.length > 0 ? thumbSources[thumbSources.length - 1]?.url : '';
+        const thumb = isSafeHttpUrl(rawThumb)
+          ? rawThumb
+          : vid
+          ? `https://img.youtube.com/vi/${vid}/hqdefault.jpg`
+          : '';
+        const duration = sanitizeText(extractBadgeText(lv?.contentImage?.thumbnailViewModel?.overlays || []), 40);
+        const ownerChannel = sanitizeText(
+          lv?.metadata?.lockupMetadataViewModel?.metadata?.contentMetadataViewModel?.metadataRows?.[0]
+            ?.metadataParts?.[0]?.text?.content || channelTitle,
+          160
+        );
+        const watchIdx = typeof watchEp?.index === 'number' ? watchEp.index + 1 : idx + 1;
+        const originalOrder = Number.isFinite(watchIdx) && watchIdx > 0 ? watchIdx : idx + 1;
+
+        return {
+          videoId: vid || `unavailable-${idx + 1}`,
+          youtubeUrl: vid ? `https://www.youtube.com/watch?v=${vid}` : '',
+          title:
+            availability === 'deleted'
+              ? 'Deleted Video (মুছে ফেলা ভিডিও)'
+              : availability === 'private'
+              ? 'Private Video (ব্যক্তিগত ভিডিও)'
+              : sanitizeText(rawTitle || `Video #${originalOrder}`, 240),
+          description: '',
+          thumbnail: thumb,
+          duration,
+          channelTitle: ownerChannel,
+          originalOrder,
+          availability,
+          alreadyImported: Boolean(vid && existingVideoIds.has(vid)),
+        };
+      });
+
+      mappedVideos.sort((a, b) => a.originalOrder - b.originalOrder);
+
+      return res.json({
+        success: true,
+        apiMode: 'public_web_fallback',
+        playlistId,
+        playlistTitle,
+        channelTitle,
+        thumbnail: mappedVideos.find((v) => v.thumbnail)?.thumbnail || '',
+        youtubeUrl: `https://www.youtube.com/playlist?list=${playlistId}`,
+        totalCount: mappedVideos.length,
+        videos: mappedVideos,
+      });
+    } catch {
+      return res.status(502).json({
+        success: false,
+        message: 'YouTube প্লেলিস্ট আমদানি ব্যর্থ হয়েছে। লিংকটি সঠিক ও Public কি না পরীক্ষা করুন।',
+      });
+    }
+  });
+
+  // Admin: Batch Publish YouTube Playlist Videos (Zero Duplicates, Exact Serial Order)
+  app.post('/api/admin/youtube/publish-playlist', authenticate, requireAdmin, (req: AuthRequest, res) => {
+    const body = req.body || {};
+    const playlistId = sanitizeText(body.playlistId, 128);
+    const playlistTitle = sanitizeText(body.playlistTitle || 'YouTube Playlist', 240);
+    const channelTitle = sanitizeText(body.channelTitle || '', 160);
+    const playlistThumbnail = sanitizeMediaValue(body.thumbnail, false);
+    const playlistYoutubeUrl = isSafeHttpUrl(String(body.youtubeUrl || ''))
+      ? String(body.youtubeUrl).trim().slice(0, 500)
+      : `https://www.youtube.com/playlist?list=${playlistId}`;
+    const targetSection: 'video-classes' | 'entertainment' =
+      body.targetSection === 'entertainment' ? 'entertainment' : 'video-classes';
+    const incomingVideos = Array.isArray(body.videos) ? body.videos : [];
+
+    if (!playlistId || incomingVideos.length === 0) {
+      return res.status(400).json({ success: false, message: 'প্রকাশ করার মতো কোনো বৈধ ভিডিও পাওয়া যায়নি।' });
+    }
+
+    const now = new Date().toISOString();
+    const addedVideos: any[] = [];
+    let skippedCount = 0;
+
+    if (targetSection === 'entertainment') {
+      if (!Array.isArray(db.entertainmentVideos)) db.entertainmentVideos = [];
+      const existingVidSet = new Set(
+        db.entertainmentVideos.map((v) => String(v.youtubeVideoId || '').trim()).filter(Boolean)
+      );
+      const categoryId = sanitizeText(body.categoryId || 'ent-skills', 80);
+      const cat = (db.entertainmentCategories || []).find((c) => c.id === categoryId);
+      const subTopic = sanitizeText(body.subTopic || '', 140);
+      const language = sanitizeText(body.language || 'বাংলা', 60);
+      const publishStatus = body.publishStatus === 'Draft' ? 'Draft' : 'Published';
+
+      const newItems: any[] = [];
+      incomingVideos.forEach((item: any, idx: number) => {
+        const vid = String(item?.videoId || '').trim();
+        if (!/^[a-zA-Z0-9_-]{6,20}$/.test(vid) || item?.availability !== 'available') {
+          skippedCount += 1;
+          return;
+        }
+        if (existingVidSet.has(vid)) {
+          skippedCount += 1;
+          return;
+        }
+        existingVidSet.add(vid);
+        const order = Math.max(1, Number(item?.playlistOrder || item?.originalOrder || idx + 1));
+        const thumb = sanitizeMediaValue(item?.thumbnail, false) || `https://img.youtube.com/vi/${vid}/hqdefault.jpg`;
+        const newVideo = {
+          id: `ev-${Date.now()}-${idx}-${Math.random().toString(36).slice(2, 6)}`,
+          title: sanitizeText(item?.title || `Episode ${order}`, 240),
+          description: sanitizeText(item?.description || `${playlistTitle} — পর্ব ${order}`, 6000),
+          thumbnailUrl: thumb,
+          videoSource: 'youtube' as const,
+          youtubeVideoId: vid,
+          youtubeUrl: `https://www.youtube.com/watch?v=${vid}`,
+          storageUrl: '',
+          categoryId: cat ? cat.id : categoryId,
+          categoryName: cat ? cat.nameBn : 'দক্ষতা উন্নয়ন',
+          subTopic,
+          duration: sanitizeText(item?.duration || '10:00', 40),
+          language,
+          releaseDate: now.split('T')[0],
+          publishStatus,
+          featuredStatus: false,
+          trendingStatus: false,
+          recommendedStatus: true,
+          playlistId,
+          playlistTitle,
+          playlistOrder: order,
+          views: 0,
+          createdAt: now,
+          updatedAt: now,
+        };
+        newItems.push(newVideo);
+        addedVideos.push(newVideo);
+      });
+
+      // Push preserving serial order
+      db.entertainmentVideos.push(...newItems);
+    } else {
+      if (!Array.isArray(db.videoClasses)) db.videoClasses = [];
+      const existingVidSet = new Set(
+        db.videoClasses.map((v) => String(v.videoId || '').trim()).filter(Boolean)
+      );
+      const subject = sanitizeText(body.subject || playlistTitle || 'সাধারণ', 120);
+      const instructor = sanitizeText(body.instructor || channelTitle || req.authUser!.name, 160);
+
+      const newItems: any[] = [];
+      incomingVideos.forEach((item: any, idx: number) => {
+        const vid = String(item?.videoId || '').trim();
+        if (!/^[a-zA-Z0-9_-]{6,20}$/.test(vid) || item?.availability !== 'available') {
+          skippedCount += 1;
+          return;
+        }
+        if (existingVidSet.has(vid)) {
+          skippedCount += 1;
+          return;
+        }
+        existingVidSet.add(vid);
+        const order = Math.max(1, Number(item?.playlistOrder || item?.originalOrder || idx + 1));
+        const thumb = sanitizeMediaValue(item?.thumbnail, false) || `https://img.youtube.com/vi/${vid}/hqdefault.jpg`;
+        const newVc = {
+          id: `vc-${Date.now()}-${idx}-${Math.random().toString(36).slice(2, 6)}`,
+          title: sanitizeText(item?.title || `Class #${order}`, 240),
+          youtubeUrl: `https://www.youtube.com/watch?v=${vid}`,
+          videoId: vid,
+          thumbnail: thumb,
+          subject,
+          instructor,
+          description: sanitizeText(item?.description || `${playlistTitle} · সিরিয়াল #${order}`, 3000),
+          duration: sanitizeText(item?.duration || '', 40),
+          playlistId,
+          playlistTitle,
+          playlistOrder: order,
+          createdAt: now,
+        };
+        newItems.push(newVc);
+        addedVideos.push(newVc);
+      });
+
+      // Keep original serial order #1, #2, #3... cleanly
+      db.videoClasses.push(...newItems);
+    }
+
+    if (addedVideos.length === 0) {
+      return res.status(400).json({
+        success: false,
+        message: 'এই প্লেলিস্টের সকল নির্বাচিত ভিডিও আগে থেকেই যুক্ত আছে বা প্রকাশযোগ্য নয়।',
+      });
+    }
+
+    if (!Array.isArray(db.youtubePlaylists)) db.youtubePlaylists = [];
+    const safePlaylistDocId = `ytpl-${playlistId.replace(/[^a-zA-Z0-9_-]/g, '')}-${targetSection}`;
+    const existingRecord = db.youtubePlaylists.find((p) => p.id === safePlaylistDocId || (p.playlistId === playlistId && p.targetSection === targetSection));
+    const currentImportedCount =
+      targetSection === 'entertainment'
+        ? (db.entertainmentVideos || []).filter((v) => v.playlistId === playlistId).length
+        : (db.videoClasses || []).filter((v) => v.playlistId === playlistId).length;
+
+    const playlistRecord = {
+      id: existingRecord ? existingRecord.id : safePlaylistDocId,
+      playlistId,
+      title: playlistTitle,
+      channelTitle,
+      thumbnail: playlistThumbnail || addedVideos[0]?.thumbnail || addedVideos[0]?.thumbnailUrl || '',
+      youtubeUrl: playlistYoutubeUrl,
+      targetSection,
+      categoryId: sanitizeText(body.categoryId || '', 128),
+      subject: sanitizeText(body.subject || '', 120),
+      instructor: sanitizeText(body.instructor || channelTitle || '', 160),
+      totalCount: Math.max(Number(body.totalCount) || incomingVideos.length, currentImportedCount),
+      importedCount: currentImportedCount,
+      lastUpdatedAt: now,
+      createdAt: existingRecord ? existingRecord.createdAt : now,
+    };
+
+    if (existingRecord) {
+      Object.assign(existingRecord, playlistRecord);
+    } else {
+      db.youtubePlaylists.unshift(playlistRecord);
+    }
+
+    addAuditLog(
+      req.authUser!.name,
+      `Published ${addedVideos.length} videos from YouTube Playlist "${playlistTitle}" (${targetSection})`
+    );
+    broadcastPublicUpdate(targetSection === 'entertainment' ? 'entertainment' : 'video_classes', 'created');
+    res.json({
+      success: true,
+      addedCount: addedVideos.length,
+      skippedCount,
+      addedVideos,
+      playlistRecord,
+      message: `প্লেলিস্ট থেকে ${addedVideos.length}টি ভিডিও সফলভাবে প্রকাশিত হয়েছে!`,
+    });
+  });
+
+  app.delete('/api/admin/youtube/playlists/:id', authenticate, requireAdmin, (req: AuthRequest, res) => {
+    const idx = (db.youtubePlaylists || []).findIndex((p) => p.id === req.params.id);
+    if (idx === -1) return res.status(404).json({ success: false, message: 'প্লেলিস্ট রেকর্ড পাওয়া যায়নি।' });
+    const [removed] = db.youtubePlaylists.splice(idx, 1);
+    markDocDeleted('youtube_playlists', removed.id);
+    addAuditLog(req.authUser!.name, `Removed saved playlist tracker "${removed.title}"`);
+    broadcastPublicUpdate('youtube_playlists', 'deleted');
     res.json({ success: true });
   });
 
@@ -3634,12 +5241,15 @@ ${persona}
     if (!Array.isArray(db.clothProducts)) db.clothProducts = [];
     db.clothProducts.unshift(product);
     addAuditLog(req.authUser!.name, `Added cloth store product "${product.name}" (৳${product.price})`);
+    broadcastPublicUpdate('cloth_products', 'created');
     res.json({ success: true, product });
   });
 
   app.delete('/api/admin/cloth-products/:id', authenticate, requireAdmin, (req: AuthRequest, res) => {
+    markDocDeleted('cloth_products', req.params.id);
     db.clothProducts = (db.clothProducts || []).filter((p) => p.id !== req.params.id);
     saveDB();
+    broadcastPublicUpdate('cloth_products', 'deleted');
     res.json({ success: true });
   });
 
@@ -3652,24 +5262,53 @@ ${persona}
     res.json({ success: true, downloads: book.downloads });
   });
 
-  if (process.env.NODE_ENV !== 'production') {
-    const { createServer: createViteServer } = await import('vite');
+  return app;
+}
+
+const app = createApiApp();
+
+const port = Number(process.env.PORT) || 3000;
+const distDir = path.resolve(__dirname, 'dist');
+const distIndexPath = path.join(distDir, 'index.html');
+const isProductionRuntime =
+  process.env.NODE_ENV === 'production' ||
+  IS_VERCEL ||
+  Boolean(process.env.K_SERVICE) ||
+  process.env.npm_lifecycle_event === 'start';
+
+if (!isProductionRuntime) {
+  import('vite').then(async ({ createServer: createViteServer }) => {
     const vite = await createViteServer({
-      server: { middlewareMode: true },
+      server: { middlewareMode: true, hmr: false },
       appType: 'spa',
     });
     app.use(vite.middlewares);
-  } else {
-    app.use(express.static(path.resolve(__dirname, 'dist')));
-    app.get('*', (_req, res) => {
-      res.sendFile(path.resolve(__dirname, 'dist', 'index.html'));
+    app.listen(port, '0.0.0.0', () => {
+      console.log(`Excellence Teaching Home dev server running on port ${port}`);
+      ensureFirestorePublicHydrated(true).catch(() => {});
     });
+  }).catch((err) => {
+    console.error('Failed to start Vite dev server:', err);
+    app.listen(port, '0.0.0.0', () => {
+      console.log(`Excellence Teaching Home fallback server running on port ${port}`);
+      ensureFirestorePublicHydrated(true).catch(() => {});
+    });
+  });
+} else {
+  if (fs.existsSync(distDir)) {
+    app.use(express.static(distDir));
   }
-
-  const port = Number(process.env.PORT) || 3000;
+  app.get('*', (_req, res) => {
+    if (fs.existsSync(distIndexPath)) {
+      res.sendFile(distIndexPath);
+    } else {
+      res.status(200).send('Excellence Teaching Home server is running.');
+    }
+  });
   app.listen(port, '0.0.0.0', () => {
-    console.log(`Excellence Teaching Home server running on port ${port}`);
+    console.log(`Excellence Teaching Home production server running on port ${port}`);
+    ensureFirestorePublicHydrated(true).catch(() => {});
   });
 }
 
-startServer();
+export default app;

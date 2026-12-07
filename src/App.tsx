@@ -4,7 +4,7 @@ import {
   Search, Sun, Moon, Menu, X, ChevronRight, Download, User as UserIcon,
   LogOut, Home, Phone, Mail, MapPin, Clock, BookOpenCheck, Building,
   ArrowRight, CheckCircle2, Layers, Sparkles, HelpCircle, Hash, Newspaper,
-  Eye, Trash2, Plus, ShoppingBag, PlayCircle, Smartphone, ExternalLink
+  Eye, Trash2, Plus, ShoppingBag, PlayCircle, Smartphone, ExternalLink, ListVideo
 } from 'lucide-react';
 import {
   User, PublicState, Course, AcademicBook, PublicTeacher, PublicStudent, Exam, Post, VideoClass, SkillSubmission, Resource
@@ -19,7 +19,15 @@ import {
   syncAdminOverviewToCloud,
   syncInquiryDirectToCloud,
   syncOrderDirectToCloud,
+  subscribeToPublicCloudUpdates,
 } from './utils/cloudSync';
+import {
+  getPendingCloudDeletes,
+  loadAdminVault,
+  loadPublicVault,
+  saveAdminVault,
+  savePublicVault,
+} from './utils/localVault';
 import { auth, isFirebaseBootstrappedAdmin, signOutFirebaseGoogle, AUTHORIZED_ADMIN_EMAILS } from './firebase';
 import { AuthModal } from './components/AuthModal';
 import { ReaderAppView } from './components/ReaderAppView';
@@ -34,6 +42,7 @@ import { SkillSubmissionModal } from './components/SkillSubmissionModal';
 import { SkillDetailModal } from './components/SkillDetailModal';
 import { StudentPortfolioView } from './components/StudentPortfolioView';
 import { KnowledgeEntertainmentView, KnowledgeHubIcon } from './components/KnowledgeEntertainmentView';
+import { YouTubeInternalPlayer } from './components/YouTubeInternalPlayer';
 import { DEFAULT_ENTERTAINMENT_CATEGORIES, DEFAULT_ENTERTAINMENT_FEATURED } from './data/entertainmentCategories';
 
 type MainView =
@@ -82,6 +91,7 @@ export default function App() {
   const [selectedBookSector, setSelectedBookSector] = useState<'সবগুলো' | 'একাডেমিক বই' | 'একাডেমিক ই-বুক' | 'পিডিএফ' | 'হার্ডকভার'>('সবগুলো');
   const [adminInitialSection, setAdminInitialSection] = useState<string>('overview');
   const [activeVideoClass, setActiveVideoClass] = useState<VideoClass | null>(null);
+  const [videoClassPlaylistFilter, setVideoClassPlaylistFilter] = useState<string>('all');
 
   // Detail Modals
   const [detailCourse, setDetailCourse] = useState<Course | null>(null);
@@ -136,10 +146,20 @@ export default function App() {
   // Toast Notification
   const [toast, setToast] = useState('');
   const autoCloudHydratedRef = React.useRef(false);
+  const lastPublicFetchRef = React.useRef(0);
 
   useEffect(() => {
     document.documentElement.classList.toggle('dark', darkMode);
   }, [darkMode]);
+
+  useEffect(() => {
+    const isStandalone =
+      window.matchMedia('(display-mode: standalone)').matches ||
+      Boolean((window.navigator as { standalone?: boolean }).standalone);
+    if (isStandalone) {
+      setAppShellMode('app');
+    }
+  }, []);
 
   useEffect(() => {
     if (currentUser) {
@@ -181,10 +201,43 @@ export default function App() {
       setPortfolioUserId(portfolioParam.trim());
       setActiveView('student-portfolio');
     }
-    fetchPublicState();
+    fetchPublicState(true, true);
     if (authToken) {
       verifyStoredSession(authToken);
     }
+
+    let publicStream: EventSource | null = null;
+    let streamReconnectTimer: ReturnType<typeof setTimeout> | null = null;
+    let unmounted = false;
+
+    const connectPublicStream = () => {
+      if (unmounted || typeof EventSource === 'undefined') return;
+      try {
+        publicStream = new EventSource('/api/public/stream');
+        publicStream.addEventListener('content_updated', () => {
+          fetchPublicState(false, true);
+        });
+        publicStream.onerror = () => {
+          if (publicStream) {
+            publicStream.close();
+            publicStream = null;
+          }
+          if (!unmounted && !streamReconnectTimer) {
+            streamReconnectTimer = setTimeout(() => {
+              streamReconnectTimer = null;
+              connectPublicStream();
+            }, 4000);
+          }
+        };
+      } catch {
+        // ignore if EventSource fails to initialize
+      }
+    };
+    connectPublicStream();
+
+    const unsubCloudRealtime = subscribeToPublicCloudUpdates(() => {
+      fetchPublicState(true, true);
+    });
 
     const unsubAuth = onAuthStateChanged(auth, async (fbUser) => {
       if (!fbUser || !fbUser.emailVerified) return;
@@ -213,11 +266,21 @@ export default function App() {
         activeToken = await recoverSessionFromFirebase(fbUser);
       }
 
-      // If bootstrapped Admin is signed in, automatically restore Cloud Firestore snapshot into Express & sync back
+      // If bootstrapped Admin is signed in, automatically restore Cloud Firestore + local vault snapshot into Express & sync back
       if (activeToken && isFirebaseBootstrappedAdmin() && !autoCloudHydratedRef.current) {
         autoCloudHydratedRef.current = true;
         try {
-          const cloudSnap = await pullFullAdminSnapshotFromCloud();
+          const [cloudSnap, localVault] = await Promise.all([
+            pullFullAdminSnapshotFromCloud().catch(() => null),
+            loadAdminVault().catch(() => null),
+          ]);
+          if (localVault) {
+            await fetch('/api/admin/restore-from-cloud', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${activeToken}` },
+              body: JSON.stringify({ ...localVault, replace: false }),
+            });
+          }
           if (cloudSnap) {
             await fetch('/api/admin/restore-from-cloud', {
               method: 'POST',
@@ -230,9 +293,10 @@ export default function App() {
           });
           const ovJson = await ovRes.json();
           if (ovRes.ok && ovJson.success) {
+            saveAdminVault(ovJson).catch(() => undefined);
             await syncAdminOverviewToCloud(ovJson);
           }
-          fetchPublicState();
+          fetchPublicState(true, true);
         } catch {
           // non-fatal background sync
         }
@@ -240,15 +304,33 @@ export default function App() {
     });
 
     const onPwaInstalled = () => {
+      setAppShellMode('app');
       setToast('অভিনন্দন! অ্যাপটি সফলভাবে ডাউনলোড ও ইনস্টল হয়েছে।');
       setTimeout(() => setToast(''), 5000);
     };
+    const onVisibilityChange = () => {
+      if (document.visibilityState === 'visible' && Date.now() - lastPublicFetchRef.current >= 15000) {
+        fetchPublicState(false);
+      }
+    };
     window.addEventListener('pwa-installed-success', onPwaInstalled);
+    document.addEventListener('visibilitychange', onVisibilityChange);
     return () => {
+      unmounted = true;
+      if (streamReconnectTimer) clearTimeout(streamReconnectTimer);
+      if (publicStream) publicStream.close();
+      unsubCloudRealtime();
       unsubAuth();
       window.removeEventListener('pwa-installed-success', onPwaInstalled);
+      document.removeEventListener('visibilitychange', onVisibilityChange);
     };
   }, []);
+
+  useEffect(() => {
+    if (Date.now() - lastPublicFetchRef.current >= 15000) {
+      fetchPublicState(false);
+    }
+  }, [activeView]);
 
   const notify = (msg: string) => {
     setToast(msg);
@@ -257,6 +339,7 @@ export default function App() {
 
   const verifyStoredSession = async (token: string) => {
     try {
+      await auth.authStateReady().catch(() => undefined);
       const res = await fetch('/api/me', {
         headers: { Authorization: `Bearer ${token}` },
       });
@@ -282,7 +365,10 @@ export default function App() {
     }
   };
 
-  const mergeById = <T extends { id?: string }>(primary: T[] = [], fallback: T[] = []): T[] => {
+  const mergeById = <T extends { id?: string; updatedAt?: string; lastUpdatedAt?: string; createdAt?: string }>(
+    primary: T[] = [],
+    fallback: T[] = []
+  ): T[] => {
     const map = new Map<string, T>();
     for (const item of fallback) {
       if (item?.id) map.set(item.id, item);
@@ -290,22 +376,47 @@ export default function App() {
     for (const item of primary) {
       if (item?.id) {
         const existing = map.get(item.id);
+        if (existing) {
+          const existingTs = Date.parse(existing.updatedAt || existing.lastUpdatedAt || existing.createdAt || '');
+          const incomingTs = Date.parse(item.updatedAt || item.lastUpdatedAt || item.createdAt || '');
+          if (!Number.isNaN(existingTs) && !Number.isNaN(incomingTs) && existingTs > incomingTs) {
+            map.set(item.id, { ...item, ...existing });
+            continue;
+          }
+        }
         map.set(item.id, { ...(existing || {}), ...item });
       }
     }
     return Array.from(map.values());
   };
 
-  const fetchPublicState = async () => {
+  const fetchPublicState = async (includeCloud: boolean | unknown = true, force = false) => {
+    const shouldFetchCloud = typeof includeCloud === 'boolean' ? includeCloud : true;
+    if (!force && Date.now() - lastPublicFetchRef.current < 1500) return;
+    lastPublicFetchRef.current = Date.now();
     try {
-      const [serverRes, cloudData] = await Promise.all([
+      const [serverRes, cloudData, cachedVault, pendingDeletes] = await Promise.all([
         fetch('/api/public/state').then((r) => r.json()).catch(() => null),
-        fetchPublicCatalogFromCloud().catch(() => null),
+        shouldFetchCloud ? fetchPublicCatalogFromCloud().catch(() => null) : Promise.resolve(null),
+        loadPublicVault().catch(() => null),
+        getPendingCloudDeletes().catch(() => []),
       ]);
 
-      if (!serverRes && !cloudData) return;
+      if (!serverRes && !cloudData && !cachedVault) return;
 
-      const base: PublicState = serverRes || {
+      const deletedSetByCol = new Map<string, Set<string>>();
+      for (const del of pendingDeletes || []) {
+        if (!deletedSetByCol.has(del.collection)) deletedSetByCol.set(del.collection, new Set());
+        deletedSetByCol.get(del.collection)!.add(del.id);
+      }
+      const filterNotDeleted = <T extends { id?: string }>(arr: T[] | undefined, col: string): T[] => {
+        const list = Array.isArray(arr) ? arr : [];
+        const delSet = deletedSetByCol.get(col);
+        if (!delSet || delSet.size === 0) return list;
+        return list.filter((item) => !item?.id || !delSet.has(item.id));
+      };
+
+      const base: PublicState = serverRes || cachedVault || {
         academySettings: cloudData?.academySettings || {
           name: 'Excellence Teaching Home',
           tagline: 'অনলাইন ও অফলাইন শিক্ষা প্ল্যাটফর্ম',
@@ -320,6 +431,7 @@ export default function App() {
         academicBooks: [],
         readerBooks: [],
         videoClasses: [],
+        youtubePlaylists: [],
         clothProducts: [],
         resources: [],
         offlineBranches: [],
@@ -339,37 +451,64 @@ export default function App() {
         stats: { totalStudents: 0, totalTeachers: 0, totalCourses: 0, totalBooks: 0 },
       };
 
+      // Use cached offline vault only when backend server snapshot is unavailable (offline PWA fallback)
+      if (cachedVault && !serverRes) {
+        base.courses = mergeById(base.courses, filterNotDeleted(cachedVault.courses, 'courses'));
+        base.academicBooks = mergeById(base.academicBooks, filterNotDeleted(cachedVault.academicBooks, 'academic_books'));
+        base.readerBooks = mergeById(base.readerBooks, filterNotDeleted(cachedVault.readerBooks, 'reader_books'));
+        base.videoClasses = mergeById(base.videoClasses || [], filterNotDeleted(cachedVault.videoClasses, 'video_classes'));
+        base.youtubePlaylists = mergeById(base.youtubePlaylists || [], filterNotDeleted(cachedVault.youtubePlaylists, 'youtube_playlists'));
+        base.clothProducts = mergeById(base.clothProducts || [], filterNotDeleted(cachedVault.clothProducts, 'cloth_products'));
+        base.resources = mergeById(base.resources, filterNotDeleted(cachedVault.resources, 'resources'));
+        base.offlineBranches = mergeById(base.offlineBranches, filterNotDeleted(cachedVault.offlineBranches, 'offline_branches'));
+        base.offlineBatches = mergeById(base.offlineBatches, filterNotDeleted(cachedVault.offlineBatches, 'offline_batches'));
+        base.exams = mergeById(base.exams, filterNotDeleted(cachedVault.exams, 'exams'));
+        base.posts = mergeById(base.posts, filterNotDeleted(cachedVault.posts, 'posts'));
+        base.notifications = mergeById(base.notifications, filterNotDeleted(cachedVault.notifications, 'notifications'));
+        base.entertainmentVideos = mergeById(base.entertainmentVideos || [], filterNotDeleted(cachedVault.entertainmentVideos, 'entertainment_videos'));
+        base.entertainmentSeries = mergeById(base.entertainmentSeries || [], filterNotDeleted(cachedVault.entertainmentSeries, 'entertainment_series'));
+        base.entertainmentEpisodes = mergeById(base.entertainmentEpisodes || [], filterNotDeleted(cachedVault.entertainmentEpisodes, 'entertainment_episodes'));
+        base.skillSubmissions = mergeById(base.skillSubmissions || [], filterNotDeleted(cachedVault.skillSubmissions, 'skill_submissions'));
+        base.teachers = mergeById(base.teachers || [], cachedVault.teachers || []);
+        base.students = mergeById(base.students || [], cachedVault.students || []);
+      }
+
       if (cloudData) {
-        base.courses = mergeById(cloudData.courses, base.courses);
-        base.academicBooks = mergeById(cloudData.academicBooks, base.academicBooks);
-        base.readerBooks = mergeById(cloudData.readerBooks, base.readerBooks);
-        base.videoClasses = mergeById(cloudData.videoClasses, base.videoClasses || []);
-        base.clothProducts = mergeById(cloudData.clothProducts, base.clothProducts || []);
-        base.resources = mergeById(cloudData.resources, base.resources);
-        base.offlineBranches = mergeById(cloudData.offlineBranches, base.offlineBranches);
-        base.offlineBatches = mergeById(cloudData.offlineBatches, base.offlineBatches);
-        base.exams = mergeById(cloudData.exams, base.exams);
-        base.posts = mergeById(cloudData.posts, base.posts);
-        base.notifications = mergeById(cloudData.notifications, base.notifications);
-        base.entertainmentVideos = mergeById(cloudData.entertainmentVideos, base.entertainmentVideos || []);
-        base.entertainmentSeries = mergeById(cloudData.entertainmentSeries, base.entertainmentSeries || []);
-        base.entertainmentEpisodes = mergeById(cloudData.entertainmentEpisodes, base.entertainmentEpisodes || []);
+        base.courses = mergeById(filterNotDeleted(cloudData.courses, 'courses'), base.courses);
+        base.academicBooks = mergeById(filterNotDeleted(cloudData.academicBooks, 'academic_books'), base.academicBooks);
+        base.readerBooks = mergeById(filterNotDeleted(cloudData.readerBooks, 'reader_books'), base.readerBooks);
+        base.videoClasses = mergeById(filterNotDeleted(cloudData.videoClasses, 'video_classes'), base.videoClasses || []);
+        base.youtubePlaylists = mergeById(filterNotDeleted(cloudData.youtubePlaylists, 'youtube_playlists'), base.youtubePlaylists || []);
+        base.clothProducts = mergeById(filterNotDeleted(cloudData.clothProducts, 'cloth_products'), base.clothProducts || []);
+        base.resources = mergeById(filterNotDeleted(cloudData.resources, 'resources'), base.resources);
+        base.offlineBranches = mergeById(filterNotDeleted(cloudData.offlineBranches, 'offline_branches'), base.offlineBranches);
+        base.offlineBatches = mergeById(filterNotDeleted(cloudData.offlineBatches, 'offline_batches'), base.offlineBatches);
+        base.exams = mergeById(filterNotDeleted(cloudData.exams, 'exams'), base.exams);
+        base.posts = mergeById(filterNotDeleted(cloudData.posts, 'posts'), base.posts);
+        base.notifications = mergeById(filterNotDeleted(cloudData.notifications, 'notifications'), base.notifications);
+        base.entertainmentVideos = mergeById(filterNotDeleted(cloudData.entertainmentVideos, 'entertainment_videos'), base.entertainmentVideos || []);
+        base.entertainmentSeries = mergeById(filterNotDeleted(cloudData.entertainmentSeries, 'entertainment_series'), base.entertainmentSeries || []);
+        base.entertainmentEpisodes = mergeById(filterNotDeleted(cloudData.entertainmentEpisodes, 'entertainment_episodes'), base.entertainmentEpisodes || []);
         if (Array.isArray(cloudData.skillCategories) && cloudData.skillCategories.length > 0) {
           base.skillCategories = mergeById(cloudData.skillCategories, base.skillCategories || []);
         }
-        base.skillSubmissions = mergeById(cloudData.skillSubmissions, base.skillSubmissions || []);
+        base.skillSubmissions = mergeById(filterNotDeleted(cloudData.skillSubmissions, 'skill_submissions'), base.skillSubmissions || []);
         base.teachers = mergeById(cloudData.teachers || [], base.teachers || []);
         base.students = mergeById(cloudData.students || [], base.students || []);
 
         if (cloudData.academySettings) {
           const cs = cloudData.academySettings;
           const s = base.academySettings;
+          const normalizedCloudHero =
+            cs.heroCover && cs.heroCover !== '/assets/aistudio/file_00000000e1fc8211bd15289d39549a91_e70c6c8b.png'
+              ? cs.heroCover
+              : s.heroCover;
           base.academySettings = {
             ...s,
             name: cs.name || s.name,
             tagline: cs.tagline || s.tagline,
             logo: cs.logo || s.logo,
-            heroCover: cs.heroCover || s.heroCover,
+            heroCover: normalizedCloudHero,
             hotline: cs.hotline || s.hotline || '',
             supportEmail: cs.supportEmail || s.supportEmail || '',
             mainAddress: cs.mainAddress || s.mainAddress || '',
@@ -393,20 +532,28 @@ export default function App() {
             };
           }
         }
-
-        base.stats = {
-          ...base.stats,
-          totalTeachers: base.teachers.length,
-          totalStudents: Math.max(base.stats?.totalStudents || 0, base.students.length),
-          totalCourses: base.courses.length,
-          totalBooks: base.academicBooks.length + base.readerBooks.length,
-          totalSkillWorks: (base.skillSubmissions || []).length,
-          totalEntertainmentVideos:
-            (base.entertainmentVideos || []).length + (base.entertainmentEpisodes || []).length,
-        };
       }
 
+      if (
+        !base.academySettings.heroCover ||
+        base.academySettings.heroCover === '/assets/aistudio/file_00000000e1fc8211bd15289d39549a91_e70c6c8b.png'
+      ) {
+        base.academySettings.heroCover = '/assets/aistudio/________________e6daf52f.png';
+      }
+
+      base.stats = {
+        ...base.stats,
+        totalTeachers: base.teachers.length,
+        totalStudents: Math.max(base.stats?.totalStudents || 0, base.students.length),
+        totalCourses: base.courses.length,
+        totalBooks: base.academicBooks.length + base.readerBooks.length,
+        totalSkillWorks: (base.skillSubmissions || []).length,
+        totalEntertainmentVideos:
+          (base.entertainmentVideos || []).length + (base.entertainmentEpisodes || []).length,
+      };
+
       setPublicData(base);
+      savePublicVault(base).catch(() => undefined);
     } catch {
       // handled cleanly
     } finally {
@@ -482,6 +629,7 @@ export default function App() {
       setActiveView('home');
     }
     notify('সফলভাবে লগআউট হয়েছে।');
+    fetchPublicState(true);
   };
 
   const startCheckout = (item: { id: string; title: string; price: number; type: 'course' | 'book' | 'batch' }) => {
@@ -552,6 +700,39 @@ export default function App() {
     }
   };
 
+  const filteredVideoClasses = React.useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    const filtered = (publicData?.videoClasses || []).filter((vc) => {
+      const matchesPlaylist =
+        videoClassPlaylistFilter === 'all' ||
+        (videoClassPlaylistFilter === 'single'
+          ? !vc.playlistId
+          : vc.playlistId === videoClassPlaylistFilter);
+      if (!matchesPlaylist) return false;
+      return (
+        !q ||
+        vc.title.toLowerCase().includes(q) ||
+        vc.subject.toLowerCase().includes(q) ||
+        (vc.instructor && vc.instructor.toLowerCase().includes(q)) ||
+        (vc.playlistTitle && vc.playlistTitle.toLowerCase().includes(q))
+      );
+    });
+    const playlistFirstIdx = new Map<string, number>();
+    filtered.forEach((item, idx) => {
+      if (item.playlistId && !playlistFirstIdx.has(item.playlistId)) {
+        playlistFirstIdx.set(item.playlistId, idx);
+      }
+    });
+    return filtered
+      .map((item, idx) => ({
+        item,
+        groupIdx: item.playlistId ? (playlistFirstIdx.get(item.playlistId) ?? idx) : idx,
+        orderVal: item.playlistId ? (Number(item.playlistOrder) || 99999) : idx,
+      }))
+      .sort((a, b) => (a.groupIdx !== b.groupIdx ? a.groupIdx - b.groupIdx : a.orderVal - b.orderVal))
+      .map((entry) => entry.item);
+  }, [publicData?.videoClasses, searchQuery, videoClassPlaylistFilter]);
+
   if (loading || !publicData) {
     return (
       <div className="min-h-screen bg-slate-950 text-white flex flex-col items-center justify-center p-6">
@@ -576,11 +757,6 @@ export default function App() {
     const q = searchQuery.trim().toLowerCase();
     const matchQ = !q || b.title.toLowerCase().includes(q) || b.author.toLowerCase().includes(q) || b.subject.toLowerCase().includes(q);
     return matchSector && matchQ;
-  });
-
-  const filteredVideoClasses = (publicData.videoClasses || []).filter((vc) => {
-    const q = searchQuery.trim().toLowerCase();
-    return !q || vc.title.toLowerCase().includes(q) || vc.subject.toLowerCase().includes(q) || (vc.instructor && vc.instructor.toLowerCase().includes(q));
   });
 
   const allTags = Array.from(
@@ -715,18 +891,22 @@ export default function App() {
     setMobileMenuOpen(false);
   };
 
+  const isFullBleedView = activeView === 'reader-app' || activeView === 'cloth-store' || activeView === 'entertainment';
+
   return (
-    <div className="min-h-screen bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100 pb-24 lg:pb-0 transition-colors">
-      {/* Native Mobile App Status Bar simulation */}
-      <div className="bg-slate-900 text-slate-300 text-[11px] px-4 sm:px-6 py-1.5 flex items-center justify-between font-mono tracking-wide border-b border-slate-800">
-        <span className="font-bold text-sky-400 flex items-center gap-1.5">
-          <Smartphone className="w-3.5 h-3.5" /> {settings.name} (Mobile App Edition)
+    <div className="min-h-screen bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100 pb-20 lg:pb-0 transition-colors overflow-x-clip">
+      {/* Native Mobile App Status Bar */}
+      <div className="bg-slate-900 text-slate-300 text-[11px] px-3 sm:px-6 py-1.5 flex items-center justify-between gap-2 font-mono tracking-wide border-b border-slate-800">
+        <span className="font-bold text-sky-400 flex items-center gap-1.5 min-w-0 truncate">
+          <Smartphone className="w-3.5 h-3.5 shrink-0" />
+          <span className="truncate">{settings.name}</span>
+          <span className="hidden sm:inline shrink-0">(Mobile App Edition)</span>
         </span>
-        <div className="flex items-center gap-3">
+        <div className="flex items-center gap-2 sm:gap-3 shrink-0">
           <span className="hidden sm:inline">5G · 100%</span>
           <button
             onClick={() => setAppShellMode(appShellMode === 'app' ? 'web' : 'app')}
-            className="text-[10px] bg-sky-600 text-white px-2.5 py-0.5 rounded-full font-sans font-bold hover:bg-sky-500 transition shadow-sm"
+            className="text-[10px] bg-sky-600 text-white px-2.5 py-0.5 rounded-full font-sans font-bold hover:bg-sky-500 transition shadow-sm whitespace-nowrap"
           >
             {appShellMode === 'app' ? '💻 ওয়েব মোড' : '📱 অ্যাপ মোড'}
           </button>
@@ -734,19 +914,19 @@ export default function App() {
       </div>
 
       {/* Clean 3-Zone Top Header */}
-      <header className="sticky top-0 z-40 bg-white/90 dark:bg-slate-900/90 backdrop-blur-md border-b border-slate-200 dark:border-slate-800">
-        <div className="max-w-7xl mx-auto px-4 sm:px-6 h-16 flex items-center justify-between gap-6">
+      <header className="sticky top-0 z-40 bg-white/95 dark:bg-slate-900/95 backdrop-blur-md border-b border-slate-200 dark:border-slate-800">
+        <div className="max-w-7xl mx-auto px-3 sm:px-6 h-14 sm:h-16 flex items-center justify-between gap-2 sm:gap-4">
           {/* Zone 1: Brand Logo & Title */}
           <button
             onClick={() => setActiveView('home')}
-            className="flex items-center gap-2.5 text-left whitespace-nowrap shrink-0"
+            className="flex items-center gap-2 text-left min-w-0 flex-1 lg:flex-initial shrink"
           >
             <img
               src={isSafeUrl(settings.logo) ? settings.logo : '/assets/aistudio/file_000000008f1c8211bb552cf4723f1ea2_c9979488.png'}
               alt={settings.name}
-              className="w-9 h-9 rounded-lg object-contain bg-white p-0.5 border border-slate-200 dark:border-slate-700"
+              className="w-8 h-8 sm:w-9 sm:h-9 rounded-lg object-contain bg-white p-0.5 border border-slate-200 dark:border-slate-700 shrink-0"
             />
-            <span className="font-extrabold text-base sm:text-lg tracking-tight text-slate-900 dark:text-white">
+            <span className="font-extrabold text-sm sm:text-base lg:text-lg tracking-tight text-slate-900 dark:text-white truncate">
               {settings.name}
             </span>
           </button>
@@ -794,29 +974,29 @@ export default function App() {
           </nav>
 
           {/* Zone 3: Primary Action & Utility */}
-          <div className="flex items-center gap-2 shrink-0">
+          <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
             <PWAInstallButton variant="header" />
             <button
               onClick={() => setDarkMode(!darkMode)}
               aria-label="থিম পরিবর্তন করুন"
-              className="min-h-[40px] min-w-[40px] rounded-xl border border-slate-200 dark:border-slate-700 flex items-center justify-center text-slate-600 dark:text-amber-400 hover:bg-slate-100 dark:hover:bg-slate-800 transition"
+              className="min-h-[38px] min-w-[38px] sm:min-h-[40px] sm:min-w-[40px] rounded-xl border border-slate-200 dark:border-slate-700 flex items-center justify-center text-slate-600 dark:text-amber-400 hover:bg-slate-100 dark:hover:bg-slate-800 transition"
             >
               {darkMode ? <Sun className="w-4 h-4" /> : <Moon className="w-4 h-4" />}
             </button>
 
             {currentUser ? (
-              <div className="flex items-center gap-2">
+              <div className="flex items-center gap-1.5 sm:gap-2">
                 <button
                   onClick={() => navigateProtected(isAdmin ? 'admin' : 'dashboard')}
-                  className="px-3.5 py-2 rounded-xl bg-sky-600 hover:bg-sky-700 text-white text-xs font-bold flex items-center gap-2 whitespace-nowrap"
+                  className="px-2.5 sm:px-3.5 py-2 rounded-xl bg-sky-600 hover:bg-sky-700 text-white text-xs font-bold flex items-center gap-1.5 whitespace-nowrap min-h-[38px] sm:min-h-[40px]"
                 >
-                  <UserIcon className="w-3.5 h-3.5" />
-                  <span>{currentUser.name.split(' ')[0]}</span>
+                  <UserIcon className="w-3.5 h-3.5 shrink-0" />
+                  <span className="max-w-[72px] sm:max-w-[120px] truncate">{currentUser.name.split(' ')[0]}</span>
                 </button>
                 <button
                   onClick={handleLogout}
                   aria-label="লগআউট"
-                  className="min-h-[40px] min-w-[40px] rounded-xl border border-slate-200 dark:border-slate-700 text-rose-500 flex items-center justify-center hover:bg-rose-500/10 transition"
+                  className="min-h-[38px] min-w-[38px] sm:min-h-[40px] sm:min-w-[40px] rounded-xl border border-slate-200 dark:border-slate-700 text-rose-500 flex items-center justify-center hover:bg-rose-500/10 transition"
                 >
                   <LogOut className="w-4 h-4" />
                 </button>
@@ -824,16 +1004,17 @@ export default function App() {
             ) : (
               <button
                 onClick={() => { setAuthModalMode('login'); setAuthModalOpen(true); }}
-                className="px-4 py-2 rounded-xl bg-slate-900 dark:bg-sky-600 hover:opacity-90 text-white text-xs font-bold whitespace-nowrap min-h-[40px]"
+                className="px-3 sm:px-4 py-2 rounded-xl bg-slate-900 dark:bg-sky-600 hover:opacity-90 text-white text-xs font-bold whitespace-nowrap min-h-[38px] sm:min-h-[40px]"
               >
-                লগইন / সাইন আপ
+                <span className="sm:hidden">লগইন</span>
+                <span className="hidden sm:inline">লগইন / সাইন আপ</span>
               </button>
             )}
 
             <button
               onClick={() => setMobileMenuOpen(true)}
               aria-label="মেনু খুলুন"
-              className="lg:hidden min-h-[40px] min-w-[40px] rounded-xl border border-slate-200 dark:border-slate-700 flex items-center justify-center"
+              className="lg:hidden min-h-[38px] min-w-[38px] rounded-xl border border-slate-200 dark:border-slate-700 flex items-center justify-center"
             >
               <Menu className="w-5 h-5" />
             </button>
@@ -843,14 +1024,17 @@ export default function App() {
 
       {/* Toast Message */}
       {toast && (
-        <div className="fixed top-20 right-4 z-50 bg-slate-900 dark:bg-sky-600 text-white px-5 py-3 rounded-xl shadow-2xl flex items-center gap-2 text-xs font-bold">
+        <div className="fixed top-20 left-3 right-3 sm:left-auto sm:right-4 z-50 max-w-md bg-slate-900 dark:bg-sky-600 text-white px-4 py-3 rounded-xl shadow-2xl flex items-center gap-2 text-xs font-bold">
           <CheckCircle2 className="w-4 h-4 shrink-0" />
-          <span>{toast}</span>
+          <span className="min-w-0 break-words">{toast}</span>
         </div>
       )}
 
       {/* Main Content */}
-      <main className="max-w-7xl mx-auto px-4 sm:px-6 py-8 space-y-12" role="main">
+      <main
+        className={isFullBleedView ? 'w-full' : 'max-w-7xl mx-auto px-3 sm:px-6 py-5 sm:py-8 space-y-10 sm:space-y-12'}
+        role="main"
+      >
         {activeView === 'reader-app' && (
           <ReaderAppView
             books={publicData.readerBooks}
@@ -892,6 +1076,7 @@ export default function App() {
             initialSeries={publicData.entertainmentSeries || []}
             initialEpisodes={publicData.entertainmentEpisodes || []}
             initialFeatured={publicData.entertainmentFeaturedContent || DEFAULT_ENTERTAINMENT_FEATURED}
+            savedPlaylists={(publicData.youtubePlaylists || []).filter((p) => p.targetSection === 'entertainment')}
             currentUser={currentUser}
             authToken={authToken}
             isAdmin={isAdmin}
@@ -915,11 +1100,11 @@ export default function App() {
           <div className="space-y-14">
             {/* Hero Banner featuring Uploaded Cover */}
             <section className="rounded-3xl overflow-hidden border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 grid grid-cols-1 lg:grid-cols-12 items-stretch">
-              <div className="lg:col-span-6 p-6 sm:p-10 lg:p-12 flex flex-col justify-center space-y-6">
+              <div className="lg:col-span-6 p-5 sm:p-10 lg:p-12 flex flex-col justify-center space-y-5 sm:space-y-6">
                 <p className="text-xs font-semibold text-sky-600 dark:text-sky-400">
                   অনলাইন ও অফলাইন কোচিং প্ল্যাটফর্ম · {settings.tagline}
                 </p>
-                <h1 className="text-3xl sm:text-5xl font-extrabold tracking-tight text-slate-900 dark:text-white leading-[1.15]">
+                <h1 className="text-2xl sm:text-4xl lg:text-5xl font-extrabold tracking-tight text-slate-900 dark:text-white leading-[1.18] break-words">
                   {settings.name}
                 </h1>
                 <p className="text-sm sm:text-base text-slate-600 dark:text-slate-300 leading-relaxed max-w-xl">
@@ -1034,6 +1219,109 @@ export default function App() {
               </div>
             </section>
 
+            {/* Latest Saved Video Classes & Educational Videos Showcase on Home */}
+            {((publicData.videoClasses?.length || 0) > 0 || (publicData.entertainmentVideos?.length || 0) > 0) && (
+              <section className="space-y-5">
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <div>
+                    <h2 className="text-2xl font-extrabold flex items-center gap-2">
+                      <PlayCircle className="w-6 h-6 text-rose-500" /> সাম্প্রতিক ভিডিও ক্লাস ও শিক্ষামূলক ভিডিও
+                    </h2>
+                    <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+                      সরাসরি ওয়েবসাইটের নিজস্ব প্লেয়ারে প্লেলিস্ট ও ক্লাস দেখুন
+                    </p>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-2">
+                    {(publicData.videoClasses?.length || 0) > 0 && (
+                      <button
+                        type="button"
+                        onClick={() => setActiveView('video-classes')}
+                        className="px-4 py-2 rounded-xl border border-rose-500/30 bg-rose-500/5 text-rose-600 dark:text-rose-400 text-xs font-bold hover:border-rose-500"
+                      >
+                        সব ভিডিও ক্লাস ({publicData.videoClasses?.length || 0}) →
+                      </button>
+                    )}
+                    {(publicData.entertainmentVideos?.length || 0) > 0 && (
+                      <button
+                        type="button"
+                        onClick={() => setActiveView('entertainment')}
+                        className="px-4 py-2 rounded-xl border border-indigo-500/30 bg-indigo-500/5 text-indigo-600 dark:text-indigo-400 text-xs font-bold hover:border-indigo-500"
+                      >
+                        জ্ঞান ও বিনোদন ({publicData.entertainmentVideos?.length || 0}) →
+                      </button>
+                    )}
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-5">
+                  {(publicData.videoClasses || []).slice(0, 6).map((vc) => (
+                    <button
+                      key={`home-vc-${vc.id}`}
+                      type="button"
+                      onClick={() => setActiveVideoClass(vc)}
+                      className="text-left rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 overflow-hidden hover:border-rose-500 transition group"
+                    >
+                      <div className="aspect-video bg-slate-950 relative overflow-hidden">
+                        <img
+                          src={vc.thumbnail || `https://img.youtube.com/vi/${vc.videoId}/hqdefault.jpg`}
+                          alt={vc.title}
+                          className="w-full h-full object-cover group-hover:scale-105 transition duration-300"
+                        />
+                        <div className="absolute inset-0 bg-slate-950/35 flex items-center justify-center">
+                          <div className="w-12 h-12 rounded-full bg-rose-600 text-white flex items-center justify-center shadow-lg">
+                            <PlayCircle className="w-6 h-6" />
+                          </div>
+                        </div>
+                        <span className="absolute top-2.5 left-2.5 px-2.5 py-1 rounded-lg bg-slate-950/80 text-white text-[10px] font-bold">
+                          {vc.playlistTitle ? `${vc.playlistTitle}${vc.playlistOrder ? ` #${vc.playlistOrder}` : ''}` : vc.subject || 'ভিডিও ক্লাস'}
+                        </span>
+                      </div>
+                      <div className="p-4 space-y-1">
+                        <h3 className="font-bold text-sm line-clamp-2">{vc.title}</h3>
+                        <p className="text-xs text-slate-500 line-clamp-1">{vc.instructor || vc.subject}</p>
+                      </div>
+                    </button>
+                  ))}
+
+                  {(publicData.videoClasses?.length || 0) < 6 &&
+                    (publicData.entertainmentVideos || [])
+                      .slice(0, 6 - (publicData.videoClasses?.length || 0))
+                      .map((ev) => (
+                        <button
+                          key={`home-ev-${ev.id}`}
+                          type="button"
+                          onClick={() => {
+                            setEntertainmentTarget({ itemType: 'video', itemId: ev.id });
+                            setActiveView('entertainment');
+                          }}
+                          className="text-left rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 overflow-hidden hover:border-indigo-500 transition group"
+                        >
+                          <div className="aspect-video bg-slate-950 relative overflow-hidden">
+                            <img
+                              src={ev.thumbnailUrl || (ev.youtubeVideoId ? `https://img.youtube.com/vi/${ev.youtubeVideoId}/hqdefault.jpg` : '/assets/aistudio/________________e6daf52f.png')}
+                              alt={ev.title}
+                              referrerPolicy="no-referrer"
+                              className="w-full h-full object-cover group-hover:scale-105 transition duration-300"
+                            />
+                            <div className="absolute inset-0 bg-slate-950/35 flex items-center justify-center">
+                              <div className="w-12 h-12 rounded-full bg-indigo-600 text-white flex items-center justify-center shadow-lg">
+                                <PlayCircle className="w-6 h-6" />
+                              </div>
+                            </div>
+                            <span className="absolute top-2.5 left-2.5 px-2.5 py-1 rounded-lg bg-slate-950/80 text-white text-[10px] font-bold">
+                              {ev.categoryName || 'জ্ঞান ও বিনোদন'}
+                            </span>
+                          </div>
+                          <div className="p-4 space-y-1">
+                            <h3 className="font-bold text-sm line-clamp-2">{ev.title}</h3>
+                            <p className="text-xs text-slate-500 line-clamp-1">{ev.playlistTitle || ev.subTopic || 'শিক্ষামূলক ভিডিও'}</p>
+                          </div>
+                        </button>
+                      ))}
+                </div>
+              </section>
+            )}
+
             {/* Dedicated 'একাডেমিক পড়ার বাহিরে' Spotlight Banner */}
             <section className="rounded-3xl border border-amber-500/30 bg-gradient-to-r from-slate-900 via-slate-900 to-amber-950/50 text-white p-6 sm:p-10 flex flex-col md:flex-row items-center justify-between gap-6">
               <div className="space-y-2 max-w-2xl">
@@ -1043,12 +1331,12 @@ export default function App() {
                   হার্ডকভার বই, ই-বুক বই, পিডিএফ বই এবং মোবাইলে পড়ার মতো নন-ফিকশন, ফিকশন, ইসলামিক ও আত্মউন্নয়নমূলক সাহিত্য।
                 </p>
               </div>
-              <div className="flex flex-wrap items-center gap-3 shrink-0">
+              <div className="w-full md:w-auto flex flex-wrap items-center gap-2.5 sm:gap-3">
                 <button
                   onClick={() => setActiveView('reader-app')}
-                  className="px-5 py-3.5 rounded-2xl border border-amber-400/40 bg-amber-500/10 hover:bg-amber-500/20 text-amber-300 font-bold text-sm whitespace-nowrap transition flex items-center gap-2"
+                  className="px-4 sm:px-5 py-3 sm:py-3.5 rounded-2xl border border-amber-400/40 bg-amber-500/10 hover:bg-amber-500/20 text-amber-300 font-bold text-xs sm:text-sm whitespace-nowrap transition flex items-center gap-2"
                 >
-                  <BookOpenCheck className="w-5 h-5" />
+                  <BookOpenCheck className="w-4 h-4 sm:w-5 sm:h-5" />
                   <span>বইসমূহ দেখুন</span>
                 </button>
                 {settings.bookAppUrl && isSafeUrl(settings.bookAppUrl) ? (
@@ -1056,18 +1344,18 @@ export default function App() {
                     href={settings.bookAppUrl}
                     target="_blank"
                     rel="noopener noreferrer"
-                    className="px-6 py-3.5 rounded-2xl bg-gradient-to-r from-amber-400 via-yellow-500 to-amber-600 text-slate-950 font-extrabold text-sm whitespace-nowrap hover:scale-[1.02] transition flex items-center gap-2 shadow-lg"
+                    className="px-4 sm:px-6 py-3 sm:py-3.5 rounded-2xl bg-gradient-to-r from-amber-400 via-yellow-500 to-amber-600 text-slate-950 font-extrabold text-xs sm:text-sm whitespace-nowrap hover:scale-[1.02] transition flex items-center gap-2 shadow-lg"
                   >
-                    <Smartphone className="w-5 h-5" />
+                    <Smartphone className="w-4 h-4 sm:w-5 sm:h-5" />
                     <span>বইয়ের অ্যাপে প্রবেশ করুন</span>
                     <ExternalLink className="w-4 h-4" />
                   </a>
                 ) : (
                   <button
                     onClick={() => setActiveView('reader-app')}
-                    className="px-6 py-3.5 rounded-2xl bg-gradient-to-r from-amber-400 via-yellow-500 to-amber-600 text-slate-950 font-extrabold text-sm whitespace-nowrap hover:scale-[1.02] transition flex items-center gap-2 shadow-lg"
+                    className="px-4 sm:px-6 py-3 sm:py-3.5 rounded-2xl bg-gradient-to-r from-amber-400 via-yellow-500 to-amber-600 text-slate-950 font-extrabold text-xs sm:text-sm whitespace-nowrap hover:scale-[1.02] transition flex items-center gap-2 shadow-lg"
                   >
-                    <Smartphone className="w-5 h-5" />
+                    <Smartphone className="w-4 h-4 sm:w-5 sm:h-5" />
                     <span>বইয়ের অ্যাপে প্রবেশ করুন</span>
                   </button>
                 )}
@@ -1395,108 +1683,232 @@ export default function App() {
         )}
 
         {/* ================= IMPORTANT VIDEO CLASSES VIEW ================= */}
-        {activeView === 'video-classes' && (
-          <div className="space-y-6">
-            <div className="flex flex-col md:flex-row md:items-center justify-between gap-4">
-              <div>
-                <h2 className="text-2xl sm:text-3xl font-extrabold flex items-center gap-2.5">
-                  <PlayCircle className="w-8 h-8 text-rose-500" /> গুরুত্বপূর্ণ ভিডিও ক্লাস
-                </h2>
-                <p className="text-xs text-slate-500 mt-1">
-                  অ্যাডমিন কর্তৃক বাছাইকৃত গুরুত্বপূর্ণ বিষয়ের ফ্রি ইউটিউব ক্লাস ও লেকচার
-                </p>
-              </div>
-              <div className="flex flex-wrap items-center gap-2">
-                <div className="relative w-full sm:w-64">
-                  <Search className="w-4 h-4 text-slate-400 absolute left-3 top-2.5" />
-                  <input
-                    type="text"
-                    value={searchQuery}
-                    onChange={(e) => setSearchQuery(e.target.value)}
-                    placeholder="ভিডিও ক্লাস খুঁজুন..."
-                    className="w-full pl-9 pr-4 py-2 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 text-xs outline-none focus:border-rose-500"
-                  />
-                </div>
-                {isAdmin && (
-                  <button
-                    onClick={() => {
-                      setAdminInitialSection('video-classes');
-                      setActiveView('admin');
-                    }}
-                    className="px-4 py-2 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-xs font-bold inline-flex items-center gap-1.5"
-                  >
-                    <Plus className="w-4 h-4" /> ভিডিও লিংক যুক্ত করুন
-                  </button>
-                )}
-              </div>
-            </div>
+        {activeView === 'video-classes' && (() => {
+          const allVideoClasses = publicData.videoClasses || [];
+          const playlistMetaMap = new Map<
+            string,
+            { id: string; title: string; videos: VideoClass[]; thumbnail: string }
+          >();
+          allVideoClasses.forEach((vc) => {
+            if (!vc.playlistId) return;
+            const existing = playlistMetaMap.get(vc.playlistId);
+            if (existing) {
+              existing.videos.push(vc);
+            } else {
+              playlistMetaMap.set(vc.playlistId, {
+                id: vc.playlistId,
+                title: vc.playlistTitle || 'YouTube প্লেলিস্ট',
+                videos: [vc],
+                thumbnail: vc.thumbnail || `https://img.youtube.com/vi/${vc.videoId}/hqdefault.jpg`,
+              });
+            }
+          });
+          (publicData.youtubePlaylists || [])
+            .filter((p) => p.targetSection === 'video-classes')
+            .forEach((p) => {
+              const existing = playlistMetaMap.get(p.playlistId);
+              if (existing) {
+                if (p.title) existing.title = p.title;
+                if (p.thumbnail) existing.thumbnail = p.thumbnail;
+              }
+            });
+          const savedPlaylists = Array.from(playlistMetaMap.values()).map((pl) => ({
+            ...pl,
+            videos: [...pl.videos].sort((a, b) => (Number(a.playlistOrder) || 9999) - (Number(b.playlistOrder) || 9999)),
+          }));
+          const singleVideosCount = allVideoClasses.filter((vc) => !vc.playlistId).length;
 
-            {filteredVideoClasses.length === 0 ? (
-              <div className="rounded-3xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-12 text-center space-y-2">
-                <PlayCircle className="w-10 h-10 text-rose-500/60 mx-auto" />
-                <p className="font-bold">এখনো কোনো গুরুত্বপূর্ণ ভিডিও ক্লাস যুক্ত করা হয়নি</p>
-                <p className="text-xs text-slate-500">
-                  {isAdmin
-                    ? 'অ্যাডমিন প্যানেলের "গুরুত্বপূর্ণ ভিডিও ক্লাস" সেকশনে শুধু YouTube লিংক পেস্ট করলেই টাইটেল ও থাম্বনেইল সহ এখানে চলে আসবে।'
-                    : 'অ্যাডমিন শীঘ্রই গুরুত্বপূর্ণ ভিডিও ক্লাস প্রকাশ করবেন।'}
-                </p>
+          return (
+            <div className="space-y-6">
+              <div className="flex flex-col md:flex-row md:items-center justify-between gap-4">
+                <div>
+                  <h2 className="text-2xl sm:text-3xl font-extrabold flex items-center gap-2.5">
+                    <PlayCircle className="w-8 h-8 text-rose-500" /> গুরুত্বপূর্ণ ভিডিও ক্লাস ({allVideoClasses.length})
+                  </h2>
+                  <p className="text-xs text-slate-500 mt-1">
+                    অ্যাডমিন কর্তৃক বাছাইকৃত গুরুত্বপূর্ণ বিষয়ের ফ্রি ইউটিউব ক্লাস, লেকচার ও প্লেলিস্ট
+                  </p>
+                </div>
+                <div className="flex flex-wrap items-center gap-2">
+                  <div className="relative w-full sm:w-64">
+                    <Search className="w-4 h-4 text-slate-400 absolute left-3 top-2.5" />
+                    <input
+                      type="text"
+                      value={searchQuery}
+                      onChange={(e) => setSearchQuery(e.target.value)}
+                      placeholder="ভিডিও ক্লাস খুঁজুন..."
+                      className="w-full pl-9 pr-4 py-2 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 text-xs outline-none focus:border-rose-500"
+                    />
+                  </div>
+                  {isAdmin && (
+                    <button
+                      onClick={() => {
+                        setAdminInitialSection('video-classes');
+                        setActiveView('admin');
+                      }}
+                      className="px-4 py-2 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-xs font-bold inline-flex items-center gap-1.5"
+                    >
+                      <Plus className="w-4 h-4" /> ভিডিও লিংক যুক্ত করুন
+                    </button>
+                  )}
+                </div>
               </div>
-            ) : (
-              <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6">
-                {filteredVideoClasses.map((vc) => (
-                  <div key={vc.id} className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 overflow-hidden flex flex-col justify-between group hover:border-rose-500/60 transition shadow-sm">
-                    <div>
-                      <div
-                        onClick={() => setActiveVideoClass(vc)}
-                        className="aspect-video bg-slate-950 relative overflow-hidden cursor-pointer"
-                      >
-                        <img
-                          src={vc.thumbnail || `https://img.youtube.com/vi/${vc.videoId}/hqdefault.jpg`}
-                          alt={vc.title}
-                          className="w-full h-full object-cover group-hover:scale-105 transition duration-300"
-                        />
-                        <div className="absolute inset-0 bg-slate-950/35 flex items-center justify-center group-hover:bg-slate-950/20 transition">
-                          <div className="w-14 h-14 rounded-full bg-rose-600/95 text-white flex items-center justify-center shadow-xl group-hover:scale-110 transition">
-                            <PlayCircle className="w-8 h-8" />
+
+              {/* Saved Playlists Strip & Filter Chips */}
+              {savedPlaylists.length > 0 && (
+                <div className="space-y-4">
+                  <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4 space-y-3">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <h3 className="text-sm font-extrabold flex items-center gap-2">
+                        <ListVideo className="w-4 h-4 text-rose-500" /> সংরক্ষিত প্লেলিস্টসমূহ ({savedPlaylists.length})
+                      </h3>
+                      <div className="flex flex-wrap gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() => setVideoClassPlaylistFilter('all')}
+                          className={`px-3 py-1.5 rounded-lg text-xs font-bold transition ${
+                            videoClassPlaylistFilter === 'all'
+                              ? 'bg-rose-600 text-white'
+                              : 'bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300'
+                          }`}
+                        >
+                          সবগুলো ({allVideoClasses.length})
+                        </button>
+                        {singleVideosCount > 0 && (
+                          <button
+                            type="button"
+                            onClick={() => setVideoClassPlaylistFilter('single')}
+                            className={`px-3 py-1.5 rounded-lg text-xs font-bold transition ${
+                              videoClassPlaylistFilter === 'single'
+                                ? 'bg-rose-600 text-white'
+                                : 'bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300'
+                            }`}
+                          >
+                            একক ভিডিও ({singleVideosCount})
+                          </button>
+                        )}
+                        {savedPlaylists.map((pl) => (
+                          <button
+                            key={pl.id}
+                            type="button"
+                            onClick={() => setVideoClassPlaylistFilter(pl.id)}
+                            className={`px-3 py-1.5 rounded-lg text-xs font-bold transition max-w-[220px] truncate ${
+                              videoClassPlaylistFilter === pl.id
+                                ? 'bg-rose-600 text-white'
+                                : 'bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300'
+                            }`}
+                          >
+                            {pl.title} ({pl.videos.length})
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+
+                    <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
+                      {savedPlaylists.map((pl) => (
+                        <div
+                          key={`pl-card-${pl.id}`}
+                          className="p-3 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950/60 flex items-center gap-3"
+                        >
+                          <div className="w-20 aspect-video rounded-lg overflow-hidden bg-slate-900 shrink-0">
+                            <img src={pl.thumbnail} alt={pl.title} className="w-full h-full object-cover" />
+                          </div>
+                          <div className="min-w-0 flex-1 space-y-1">
+                            <p className="text-xs font-extrabold line-clamp-1">{pl.title}</p>
+                            <p className="text-[11px] text-slate-500">{pl.videos.length} টি ভিডিও</p>
+                            <div className="flex items-center gap-1.5">
+                              {pl.videos[0] && (
+                                <button
+                                  type="button"
+                                  onClick={() => setActiveVideoClass(pl.videos[0])}
+                                  className="px-2.5 py-1 rounded-lg bg-rose-600 hover:bg-rose-700 text-white text-[10px] font-bold inline-flex items-center gap-1"
+                                >
+                                  <PlayCircle className="w-3 h-3" /> প্লেলিস্ট দেখুন
+                                </button>
+                              )}
+                              <button
+                                type="button"
+                                onClick={() => setVideoClassPlaylistFilter(pl.id)}
+                                className="px-2.5 py-1 rounded-lg border border-slate-300 dark:border-slate-700 text-[10px] font-bold"
+                              >
+                                ফিল্টার
+                              </button>
+                            </div>
                           </div>
                         </div>
-                        <span className="absolute top-3 left-3 px-2.5 py-1 rounded-lg bg-slate-950/80 text-white text-[10px] font-bold">
-                          {vc.subject || 'ভিডিও ক্লাস'}
-                        </span>
-                      </div>
-                      <div className="p-5 space-y-1.5">
-                        <h3 className="font-bold text-base leading-snug line-clamp-2">{vc.title}</h3>
-                        {vc.instructor && (
-                          <p className="text-xs text-sky-600 dark:text-sky-400 font-semibold">শিক্ষক: {vc.instructor}</p>
-                        )}
-                        {vc.description && (
-                          <p className="text-xs text-slate-500 line-clamp-2">{vc.description}</p>
-                        )}
-                      </div>
-                    </div>
-                    <div className="p-5 pt-0 flex items-center gap-2">
-                      <button
-                        onClick={() => setActiveVideoClass(vc)}
-                        className="flex-1 py-2.5 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-xs font-extrabold inline-flex items-center justify-center gap-1.5"
-                      >
-                        <PlayCircle className="w-4 h-4" /> ভিডিও দেখুন
-                      </button>
-                      <a
-                        href={vc.youtubeUrl}
-                        target="_blank"
-                        rel="noopener noreferrer"
-                        className="px-3 py-2.5 rounded-xl border border-slate-200 dark:border-slate-700 text-xs font-bold inline-flex items-center gap-1 hover:border-rose-500"
-                        title="YouTube-এ খুলুন"
-                      >
-                        <ExternalLink className="w-3.5 h-3.5" />
-                      </a>
+                      ))}
                     </div>
                   </div>
-                ))}
-              </div>
-            )}
-          </div>
-        )}
+                </div>
+              )}
+
+              {filteredVideoClasses.length === 0 ? (
+                <div className="rounded-3xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-12 text-center space-y-2">
+                  <PlayCircle className="w-10 h-10 text-rose-500/60 mx-auto" />
+                  <p className="font-bold">এখনো কোনো গুরুত্বপূর্ণ ভিডিও ক্লাস যুক্ত করা হয়নি</p>
+                  <p className="text-xs text-slate-500">
+                    {isAdmin
+                      ? 'অ্যাডমিন প্যানেলের "গুরুত্বপূর্ণ ভিডিও ক্লাস" সেকশনে শুধু YouTube লিংক পেস্ট করলেই টাইটেল ও থাম্বনেইল সহ এখানে চলে আসবে।'
+                      : 'অ্যাডমিন শীঘ্রই গুরুত্বপূর্ণ ভিডিও ক্লাস প্রকাশ করবেন।'}
+                  </p>
+                </div>
+              ) : (
+                <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6">
+                  {filteredVideoClasses.map((vc) => (
+                    <div key={vc.id} className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 overflow-hidden flex flex-col justify-between group hover:border-rose-500/60 transition shadow-sm">
+                      <div>
+                        <div
+                          onClick={() => setActiveVideoClass(vc)}
+                          className="aspect-video bg-slate-950 relative overflow-hidden cursor-pointer"
+                        >
+                          <img
+                            src={vc.thumbnail || `https://img.youtube.com/vi/${vc.videoId}/hqdefault.jpg`}
+                            alt={vc.title}
+                            className="w-full h-full object-cover group-hover:scale-105 transition duration-300"
+                          />
+                          <div className="absolute inset-0 bg-slate-950/35 flex items-center justify-center group-hover:bg-slate-950/20 transition">
+                            <div className="w-14 h-14 rounded-full bg-rose-600/95 text-white flex items-center justify-center shadow-xl group-hover:scale-110 transition">
+                              <PlayCircle className="w-8 h-8" />
+                            </div>
+                          </div>
+                          <span className="absolute top-3 left-3 px-2.5 py-1 rounded-lg bg-slate-950/80 text-white text-[10px] font-bold">
+                            {vc.playlistOrder ? `#${vc.playlistOrder} · ` : ''}{vc.subject || 'ভিডিও ক্লাস'}
+                          </span>
+                          {vc.duration && (
+                            <span className="absolute bottom-2.5 right-2.5 px-2 py-0.5 rounded bg-slate-950/85 text-white text-[10px] font-bold tabular-nums">
+                              {vc.duration}
+                            </span>
+                          )}
+                        </div>
+                        <div className="p-5 space-y-1.5">
+                          <h3 className="font-bold text-base leading-snug line-clamp-2">{vc.title}</h3>
+                          {vc.playlistTitle && (
+                            <p className="text-[11px] text-rose-500 font-bold truncate">{vc.playlistTitle}</p>
+                          )}
+                          {vc.instructor && (
+                            <p className="text-xs text-sky-600 dark:text-sky-400 font-semibold">শিক্ষক: {vc.instructor}</p>
+                          )}
+                          {vc.description && (
+                            <p className="text-xs text-slate-500 line-clamp-2">{vc.description}</p>
+                          )}
+                        </div>
+                      </div>
+                      <div className="p-5 pt-0 flex items-center gap-2">
+                        <button
+                          type="button"
+                          onClick={() => setActiveVideoClass(vc)}
+                          className="flex-1 py-2.5 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-xs font-extrabold inline-flex items-center justify-center gap-1.5"
+                        >
+                          <PlayCircle className="w-4 h-4" /> ভিডিও দেখুন
+                        </button>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          );
+        })()}
 
         {/* ================= BOOKS & LIBRARY VIEW ================= */}
         {activeView === 'books' && (
@@ -1543,15 +1955,15 @@ export default function App() {
                 {filteredAcademicBooks.map((book) => {
                   const hasPdfAccess = (book.isFree || currentUser?.purchasedBooks?.includes(book.id)) && book.pdfData && isSafeUrl(book.pdfData);
                   return (
-                    <div key={book.id} className="p-5 rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 flex gap-4">
-                      <div className="w-24 h-32 rounded-xl overflow-hidden bg-slate-100 dark:bg-slate-950 shrink-0">
+                    <div key={book.id} className="p-4 sm:p-5 rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 flex gap-3 sm:gap-4">
+                      <div className="w-20 h-28 sm:w-24 sm:h-32 rounded-xl overflow-hidden bg-slate-100 dark:bg-slate-950 shrink-0">
                         {book.cover && isSafeUrl(book.cover) ? (
                           <img src={book.cover} alt={book.title} className="w-full h-full object-cover" />
                         ) : (
                           <div className="w-full h-full flex items-center justify-center"><BookOpen className="w-6 h-6 text-slate-400" /></div>
                         )}
                       </div>
-                      <div className="flex flex-col justify-between flex-1">
+                      <div className="flex flex-col justify-between flex-1 min-w-0">
                         <div>
                           <div className="flex flex-wrap items-center gap-1.5">
                             <span className="px-2 py-0.5 rounded-md bg-sky-500/10 text-sky-600 dark:text-sky-400 text-[10px] font-bold">
@@ -1918,12 +2330,12 @@ export default function App() {
                 <h3 className="text-xl font-bold">ভর্তি চলমান অফলাইন ব্যাচসমূহ</h3>
                 <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
                   {publicData.offlineBatches.map((batch) => (
-                    <div key={batch.id} className="p-5 rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 flex justify-between items-center gap-4">
-                      <div>
-                        <h4 className="font-bold">{batch.name}</h4>
+                    <div key={batch.id} className="p-4 sm:p-5 rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 flex flex-col sm:flex-row sm:items-center justify-between gap-3 sm:gap-4">
+                      <div className="min-w-0">
+                        <h4 className="font-bold break-words">{batch.name}</h4>
                         <p className="text-xs text-slate-500">{batch.branch} · {batch.schedule}</p>
                       </div>
-                      <button onClick={() => startCheckout({ id: batch.id, title: batch.name, price: batch.monthlyFee, type: 'batch' })} className="px-4 py-2 rounded-xl bg-sky-600 text-white text-xs font-bold whitespace-nowrap">
+                      <button onClick={() => startCheckout({ id: batch.id, title: batch.name, price: batch.monthlyFee, type: 'batch' })} className="px-4 py-2 rounded-xl bg-sky-600 text-white text-xs font-bold whitespace-nowrap self-start sm:self-auto">
                         সিট বুক করুন (৳{batch.monthlyFee})
                       </button>
                     </div>
@@ -2008,6 +2420,8 @@ export default function App() {
             academicBooks={publicData.academicBooks}
             offlineBatches={publicData.offlineBatches}
             posts={publicData.posts}
+            videoClasses={publicData.videoClasses || []}
+            youtubePlaylists={publicData.youtubePlaylists || []}
             skillCategories={publicData.skillCategories || DEFAULT_SKILL_CATEGORIES}
             entertainmentVideos={publicData.entertainmentVideos || []}
             entertainmentSeries={publicData.entertainmentSeries || []}
@@ -2017,6 +2431,9 @@ export default function App() {
             onRefreshPublic={fetchPublicState}
             onOpenPortfolio={openPortfolio}
             onSelectSkillWork={openSkillDetail}
+            onOpenVideoClass={(vc) => setActiveVideoClass(vc)}
+            onOpenVideoClassesView={() => setActiveView('video-classes')}
+            onOpenEntertainmentView={() => setActiveView('entertainment')}
             onOpenEntertainmentItem={(itemType, itemId, seriesId) => {
               setEntertainmentTarget({ itemType, itemId, seriesId });
               setActiveView('entertainment');
@@ -2099,43 +2516,30 @@ export default function App() {
         </div>
       </footer>
 
-      {/* Mobile Bottom Navigation Bar (15% cap compliant) */}
-      <nav className="lg:hidden fixed bottom-0 left-0 right-0 z-40 h-16 bg-white/95 dark:bg-slate-900/95 backdrop-blur-md border-t border-slate-200 dark:border-slate-800 grid grid-cols-5 items-center">
-        {[
-          { id: 'home', label: 'হোম', icon: Home },
-          { id: 'courses', label: 'কোর্স', icon: Video },
-          { id: 'books', label: 'বই', icon: BookOpen },
-          { id: 'reader-app', label: 'বই অ্যাপ', icon: BookOpenCheck },
-          { id: isAdmin ? 'admin' : 'dashboard', label: isAdmin ? 'অ্যাডমিন' : 'প্রোফাইল', icon: UserIcon },
-        ].map((item) => (
-          <button
-            key={item.id}
-            onClick={() => navigateProtected(item.id as MainView)}
-            className={`flex flex-col items-center justify-center h-full gap-0.5 text-[10px] font-bold ${
-              activeView === item.id ? 'text-sky-600 dark:text-sky-400' : 'text-slate-500 dark:text-slate-400'
-            }`}
-          >
-            <item.icon className="w-5 h-5" />
-            <span>{item.label}</span>
-          </button>
-        ))}
-      </nav>
-
       {/* Mobile Drawer Menu */}
       {mobileMenuOpen && (
-        <div className="fixed inset-0 z-50 bg-slate-950/75 backdrop-blur-sm flex justify-end lg:hidden">
-          <div className="w-72 bg-white dark:bg-slate-900 h-full p-6 flex flex-col justify-between">
+        <div
+          onClick={() => setMobileMenuOpen(false)}
+          className="fixed inset-0 z-50 bg-slate-950/75 backdrop-blur-sm flex justify-end lg:hidden"
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="w-[85vw] max-w-xs bg-white dark:bg-slate-900 h-full p-5 sm:p-6 flex flex-col justify-between gap-6 overflow-y-auto pb-24 shadow-2xl"
+          >
             <div className="space-y-4">
               <div className="flex items-center justify-between border-b border-slate-100 dark:border-slate-800 pb-3">
-                <span className="font-bold text-sm">মেনু</span>
-                <button onClick={() => setMobileMenuOpen(false)} className="p-2 rounded-lg"><X className="w-5 h-5" /></button>
+                <span className="font-extrabold text-sm">মেনু ও বিভাগসমূহ</span>
+                <button onClick={() => setMobileMenuOpen(false)} aria-label="মেনু বন্ধ করুন" className="p-2 rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800"><X className="w-5 h-5" /></button>
               </div>
-              <div className="flex flex-col gap-2 text-sm font-semibold">
+              <div className="flex flex-col gap-1.5 text-sm font-semibold">
+                <button onClick={() => navigateProtected('reader-app')} className="text-left py-2.5 px-3 rounded-xl hover:bg-slate-100 dark:hover:bg-slate-800 text-amber-600 dark:text-amber-400 font-bold flex items-center gap-2">
+                  <BookOpenCheck className="w-4 h-4 shrink-0" /> একাডেমিক পড়ার বাহিরে (বই অ্যাপ)
+                </button>
                 <button onClick={() => navigateProtected('entertainment')} className="text-left py-2.5 px-3 rounded-xl hover:bg-slate-100 dark:hover:bg-slate-800 text-purple-600 dark:text-purple-400 font-bold flex items-center gap-2">
-                  <KnowledgeHubIcon className="w-4 h-4" /> জ্ঞান ও বিনোদন
+                  <KnowledgeHubIcon className="w-4 h-4 shrink-0" /> জ্ঞান ও বিনোদন
                 </button>
                 <button onClick={() => navigateProtected('skills-hub')} className="text-left py-2.5 px-3 rounded-xl hover:bg-slate-100 dark:hover:bg-slate-800 text-indigo-600 dark:text-indigo-400 font-bold flex items-center gap-2">
-                  <SkillsHubIcon className="w-4 h-4" /> আমাদের শিক্ষার্থীদের দক্ষতা ও উদ্যোগ
+                  <SkillsHubIcon className="w-4 h-4 shrink-0" /> আমাদের শিক্ষার্থীদের দক্ষতা ও উদ্যোগ
                 </button>
                 <button onClick={() => navigateProtected('video-classes')} className="text-left py-2.5 px-3 rounded-xl hover:bg-slate-100 dark:hover:bg-slate-800 text-rose-500 font-bold">গুরুত্বপূর্ণ ভিডিও ক্লাস</button>
                 <button onClick={() => navigateProtected('cloth-store')} className="text-left py-2.5 px-3 rounded-xl hover:bg-slate-100 dark:hover:bg-slate-800 text-emerald-500 font-bold">ক্লোথ স্টোর</button>
@@ -2167,8 +2571,8 @@ export default function App() {
 
       {/* Checkout Modal */}
       {checkoutItem && (
-        <div className="fixed inset-0 z-50 bg-slate-950/80 backdrop-blur-sm flex items-center justify-center p-4">
-          <form onSubmit={submitCheckout} className="w-full max-w-md rounded-3xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-6 space-y-4">
+        <div className="fixed inset-0 z-50 bg-slate-950/80 backdrop-blur-sm flex items-center justify-center p-4 overflow-y-auto">
+          <form onSubmit={submitCheckout} className="w-full max-w-md rounded-3xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-5 sm:p-6 space-y-4 max-h-[90vh] overflow-y-auto my-auto">
             <div className="flex justify-between items-center">
               <h3 className="font-bold text-lg">নিরাপদ পেমেন্ট ও এনরোলমেন্ট</h3>
               <button type="button" onClick={() => setCheckoutItem(null)}><X className="w-5 h-5" /></button>
@@ -2227,15 +2631,15 @@ export default function App() {
 
       {/* Course Details Modal */}
       {detailCourse && (
-        <div className="fixed inset-0 z-50 bg-slate-950/80 backdrop-blur-sm flex items-center justify-center p-4">
-          <div className="w-full max-w-2xl rounded-3xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-6 space-y-4">
-            <div className="flex justify-between items-start">
-              <div>
+        <div className="fixed inset-0 z-50 bg-slate-950/80 backdrop-blur-sm flex items-center justify-center p-4 overflow-y-auto">
+          <div className="w-full max-w-2xl rounded-3xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-5 sm:p-6 space-y-4 max-h-[90vh] overflow-y-auto my-auto">
+            <div className="flex justify-between items-start gap-3">
+              <div className="min-w-0">
                 <p className="text-xs text-sky-500 font-semibold">{detailCourse.category} · {detailCourse.duration}</p>
-                <h3 className="text-xl font-extrabold mt-1">{detailCourse.title}</h3>
+                <h3 className="text-xl font-extrabold mt-1 break-words">{detailCourse.title}</h3>
                 <p className="text-xs text-slate-500">শিক্ষক: {detailCourse.instructor}</p>
               </div>
-              <button onClick={() => setDetailCourse(null)}><X className="w-5 h-5" /></button>
+              <button onClick={() => setDetailCourse(null)} className="shrink-0"><X className="w-5 h-5" /></button>
             </div>
             <p className="text-sm text-slate-600 dark:text-slate-300 leading-relaxed">{detailCourse.description}</p>
             <button
@@ -2250,11 +2654,11 @@ export default function App() {
 
       {/* Teacher Bio Modal */}
       {detailTeacher && (
-        <div className="fixed inset-0 z-50 bg-slate-950/80 backdrop-blur-sm flex items-center justify-center p-4">
-          <div className="w-full max-w-lg rounded-3xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-6 space-y-4">
-            <div className="flex justify-between items-start">
-              <h3 className="text-xl font-extrabold">{detailTeacher.name}</h3>
-              <button onClick={() => setDetailTeacher(null)}><X className="w-5 h-5" /></button>
+        <div className="fixed inset-0 z-50 bg-slate-950/80 backdrop-blur-sm flex items-center justify-center p-4 overflow-y-auto">
+          <div className="w-full max-w-lg rounded-3xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-5 sm:p-6 space-y-4 max-h-[90vh] overflow-y-auto my-auto">
+            <div className="flex justify-between items-start gap-3">
+              <h3 className="text-xl font-extrabold break-words">{detailTeacher.name}</h3>
+              <button onClick={() => setDetailTeacher(null)} className="shrink-0"><X className="w-5 h-5" /></button>
             </div>
             <p className="text-xs text-sky-500 font-semibold">{detailTeacher.designation} · {detailTeacher.institution}</p>
             <p className="text-sm text-slate-600 dark:text-slate-300 leading-relaxed">{detailTeacher.bio}</p>
@@ -2265,8 +2669,8 @@ export default function App() {
 
       {/* Student Public Portfolio Modal */}
       {detailStudent && (
-        <div className="fixed inset-0 z-50 bg-slate-950/80 backdrop-blur-sm flex items-center justify-center p-4">
-          <div className="w-full max-w-lg rounded-3xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 overflow-hidden">
+        <div className="fixed inset-0 z-50 bg-slate-950/80 backdrop-blur-sm flex items-center justify-center p-4 overflow-y-auto">
+          <div className="w-full max-w-lg rounded-3xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 overflow-hidden max-h-[90vh] overflow-y-auto my-auto">
             {detailStudent.coverPhoto && isSafeUrl(detailStudent.coverPhoto) && (
               <div className="h-32 w-full bg-slate-900">
                 <img src={detailStudent.coverPhoto} alt={detailStudent.name} className="w-full h-full object-cover" />
@@ -2479,54 +2883,146 @@ export default function App() {
         />
       )}
 
-      {/* YouTube Embedded Video Class Player Modal */}
-      {activeVideoClass && (
-        <div className="fixed inset-0 z-50 bg-slate-950/85 backdrop-blur-sm flex items-center justify-center p-4">
-          <div className="w-full max-w-3xl rounded-3xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 overflow-hidden shadow-2xl">
-            <div className="aspect-video w-full bg-black">
-              <iframe
-                src={`https://www.youtube.com/embed/${activeVideoClass.videoId}?autoplay=1`}
-                title={activeVideoClass.title}
-                className="w-full h-full"
-                allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture"
-                allowFullScreen
-              />
-            </div>
-            <div className="p-5 sm:p-6 space-y-3">
-              <div className="flex items-start justify-between gap-4">
-                <div>
-                  <p className="text-xs text-rose-500 font-bold">{activeVideoClass.subject}</p>
-                  <h3 className="text-lg sm:text-xl font-extrabold mt-0.5">{activeVideoClass.title}</h3>
-                  {activeVideoClass.instructor && (
-                    <p className="text-xs text-slate-500 mt-0.5">শিক্ষক: {activeVideoClass.instructor}</p>
-                  )}
+      {/* Internal Video Class Player Modal with Playlist Sidebar (YouTube IFrame Player API) */}
+      {activeVideoClass && (() => {
+        const queueList = activeVideoClass.playlistId
+          ? (publicData.videoClasses || [])
+              .filter((v) => v.playlistId === activeVideoClass.playlistId)
+              .sort((a, b) => (Number(a.playlistOrder) || 9999) - (Number(b.playlistOrder) || 9999))
+          : filteredVideoClasses;
+        const curIdx = queueList.findIndex((v) => v.id === activeVideoClass.id);
+        const prevVc = curIdx > 0 ? queueList[curIdx - 1] : null;
+        const nextVc = curIdx >= 0 && curIdx < queueList.length - 1 ? queueList[curIdx + 1] : null;
+        const showSidebar = queueList.length > 1;
+
+        return (
+          <div className="fixed inset-0 z-50 bg-slate-950/90 backdrop-blur-sm flex items-center justify-center p-3 sm:p-4 overflow-y-auto">
+            <div
+              className={`w-full ${
+                showSidebar ? 'max-w-6xl' : 'max-w-4xl'
+              } rounded-3xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 overflow-hidden shadow-2xl my-auto`}
+            >
+              <div className="px-5 py-3.5 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between gap-3">
+                <div className="min-w-0">
+                  <p className="text-[11px] font-bold text-rose-500 truncate">
+                    {activeVideoClass.playlistTitle ? `${activeVideoClass.playlistTitle} · ` : ''}
+                    {activeVideoClass.playlistOrder ? `#${activeVideoClass.playlistOrder} · ` : ''}
+                    {activeVideoClass.subject}
+                  </p>
+                  <h3 className="text-sm sm:text-base font-extrabold truncate text-slate-900 dark:text-white">
+                    {activeVideoClass.title}
+                  </h3>
                 </div>
                 <button
+                  type="button"
                   onClick={() => setActiveVideoClass(null)}
-                  className="p-2 rounded-xl border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800"
+                  aria-label="প্লেয়ার বন্ধ করুন"
+                  className="p-2 rounded-xl border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 shrink-0"
                 >
                   <X className="w-5 h-5" />
                 </button>
               </div>
-              {activeVideoClass.description && (
-                <p className="text-xs sm:text-sm text-slate-600 dark:text-slate-300 leading-relaxed">
-                  {activeVideoClass.description}
-                </p>
-              )}
-              <div className="flex justify-end pt-1">
-                <a
-                  href={activeVideoClass.youtubeUrl}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  className="px-4 py-2 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-xs font-bold inline-flex items-center gap-1.5"
-                >
-                  <ExternalLink className="w-3.5 h-3.5" /> YouTube-এ দেখুন
-                </a>
+
+              <div className={`grid grid-cols-1 ${showSidebar ? 'lg:grid-cols-12' : ''}`}>
+                <div className={showSidebar ? 'lg:col-span-8 flex flex-col' : 'flex flex-col'}>
+                  <YouTubeInternalPlayer
+                    key={activeVideoClass.videoId}
+                    videoId={activeVideoClass.videoId}
+                    title={activeVideoClass.title}
+                    autoplay
+                    hasPrev={Boolean(prevVc)}
+                    hasNext={Boolean(nextVc)}
+                    onPrev={() => prevVc && setActiveVideoClass(prevVc)}
+                    onNext={() => nextVc && setActiveVideoClass(nextVc)}
+                    onEnded={() => {
+                      if (nextVc) setActiveVideoClass(nextVc);
+                    }}
+                  />
+                  <div className="p-4 sm:p-5 space-y-2">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div>
+                        <h4 className="text-base sm:text-lg font-extrabold text-slate-900 dark:text-white">
+                          {activeVideoClass.title}
+                        </h4>
+                        <div className="flex flex-wrap items-center gap-3 text-xs text-slate-500 mt-1">
+                          {activeVideoClass.instructor && <span>শিক্ষক: {activeVideoClass.instructor}</span>}
+                          {activeVideoClass.duration && (
+                            <span className="inline-flex items-center gap-1 tabular-nums">
+                              <Clock className="w-3.5 h-3.5" /> {activeVideoClass.duration}
+                            </span>
+                          )}
+                        </div>
+                      </div>
+                    </div>
+                    {activeVideoClass.description && (
+                      <p className="text-xs sm:text-sm text-slate-600 dark:text-slate-300 leading-relaxed pt-1">
+                        {activeVideoClass.description}
+                      </p>
+                    )}
+                  </div>
+                </div>
+
+                {showSidebar && (
+                  <div className="lg:col-span-4 border-t lg:border-t-0 lg:border-l border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950/70 flex flex-col">
+                    <div className="px-4 py-3 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between gap-2">
+                      <div className="flex items-center gap-2 min-w-0">
+                        <ListVideo className="w-4 h-4 text-rose-500 shrink-0" />
+                        <span className="font-extrabold text-xs sm:text-sm truncate text-slate-900 dark:text-white">
+                          {activeVideoClass.playlistTitle || 'প্লেলিস্ট ও ক্লাস তালিকা'}
+                        </span>
+                      </div>
+                      <span className="text-[11px] font-bold text-slate-500 tabular-nums shrink-0">
+                        {curIdx + 1}/{queueList.length}
+                      </span>
+                    </div>
+                    <div className="p-2.5 space-y-2 max-h-[300px] lg:max-h-[480px] overflow-y-auto">
+                      {queueList.map((item, idx) => {
+                        const isCur = item.id === activeVideoClass.id;
+                        return (
+                          <button
+                            key={item.id}
+                            type="button"
+                            onClick={() => setActiveVideoClass(item)}
+                            className={`w-full p-2 rounded-xl border text-left flex items-center gap-2.5 transition ${
+                              isCur
+                                ? 'border-rose-500 bg-rose-500/10'
+                                : 'border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 hover:border-rose-500/50'
+                            }`}
+                          >
+                            <span className={`w-6 text-center text-[11px] font-extrabold tabular-nums shrink-0 ${isCur ? 'text-rose-500' : 'text-slate-400'}`}>
+                              {item.playlistOrder || idx + 1}
+                            </span>
+                            <div className="relative w-20 aspect-video rounded-lg overflow-hidden bg-slate-900 shrink-0">
+                              <img
+                                src={item.thumbnail || `https://img.youtube.com/vi/${item.videoId}/hqdefault.jpg`}
+                                alt={item.title}
+                                className="w-full h-full object-cover"
+                              />
+                              {item.duration && (
+                                <span className="absolute bottom-0.5 right-0.5 px-1 py-0.2 rounded bg-black/80 text-white text-[9px] font-bold tabular-nums">
+                                  {item.duration}
+                                </span>
+                              )}
+                            </div>
+                            <div className="min-w-0 flex-1">
+                              <p className={`text-xs font-bold line-clamp-2 leading-snug ${isCur ? 'text-rose-600 dark:text-rose-400' : 'text-slate-900 dark:text-white'}`}>
+                                {item.title}
+                              </p>
+                              <p className="text-[10px] text-slate-500 truncate mt-0.5">
+                                {isCur ? 'এখন চলছে' : item.instructor || item.subject}
+                              </p>
+                            </div>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
               </div>
             </div>
           </div>
-        </div>
-      )}
+        );
+      })()}
 
       {/* Shahie Questions AI Assistant Widget */}
       <ShahieAIWidget
@@ -2581,32 +3077,51 @@ export default function App() {
         onNotify={notify}
       />
 
-      {/* Native Mobile Bottom Navigation Bar (International App Standard) */}
-      <nav aria-label="নিচকার অ্যাপ নেভিগেশন" className="lg:hidden fixed bottom-0 left-0 right-0 z-40 bg-white/95 dark:bg-slate-900/95 backdrop-blur-md border-t border-slate-200 dark:border-slate-800 px-3 py-2 flex items-center justify-around shadow-2xl">
+      {/* Unified Native Mobile App Bottom Navigation Bar */}
+      <nav
+        aria-label="নিচকার অ্যাপ নেভিগেশন"
+        className="lg:hidden fixed bottom-0 left-0 right-0 z-40 bg-white/95 dark:bg-slate-900/95 backdrop-blur-md border-t border-slate-200 dark:border-slate-800 grid grid-cols-5 items-center px-1 pt-1.5 pb-safe-app shadow-2xl"
+      >
         <button
-          onClick={() => setActiveView('home')}
-          className={`flex flex-col items-center gap-1 px-3 py-1 rounded-xl transition ${activeView === 'home' ? 'text-sky-600 dark:text-sky-400 font-extrabold' : 'text-slate-500 hover:text-slate-900 dark:hover:text-white'}`}
+          onClick={() => navigateProtected('home')}
+          className={`flex flex-col items-center justify-center gap-0.5 py-1.5 rounded-xl transition ${
+            activeView === 'home'
+              ? 'text-sky-600 dark:text-sky-400 font-extrabold bg-sky-500/10'
+              : 'text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white font-semibold'
+          }`}
         >
           <Home className="w-5 h-5" />
           <span className="text-[10px]">হোম</span>
         </button>
         <button
-          onClick={() => setActiveView('courses')}
-          className={`flex flex-col items-center gap-1 px-3 py-1 rounded-xl transition ${activeView === 'courses' ? 'text-sky-600 dark:text-sky-400 font-extrabold' : 'text-slate-500 hover:text-slate-900 dark:hover:text-white'}`}
+          onClick={() => navigateProtected('courses')}
+          className={`flex flex-col items-center justify-center gap-0.5 py-1.5 rounded-xl transition ${
+            activeView === 'courses'
+              ? 'text-sky-600 dark:text-sky-400 font-extrabold bg-sky-500/10'
+              : 'text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white font-semibold'
+          }`}
         >
           <Video className="w-5 h-5" />
           <span className="text-[10px]">কোর্স</span>
         </button>
         <button
-          onClick={() => setActiveView('books')}
-          className={`flex flex-col items-center gap-1 px-3 py-1 rounded-xl transition ${activeView === 'books' ? 'text-sky-600 dark:text-sky-400 font-extrabold' : 'text-slate-500 hover:text-slate-900 dark:hover:text-white'}`}
+          onClick={() => navigateProtected('books')}
+          className={`flex flex-col items-center justify-center gap-0.5 py-1.5 rounded-xl transition ${
+            activeView === 'books' || activeView === 'reader-app'
+              ? 'text-sky-600 dark:text-sky-400 font-extrabold bg-sky-500/10'
+              : 'text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white font-semibold'
+          }`}
         >
           <BookOpen className="w-5 h-5" />
           <span className="text-[10px]">বই</span>
         </button>
         <button
-          onClick={() => setActiveView('entertainment')}
-          className={`flex flex-col items-center gap-1 px-3 py-1 rounded-xl transition ${activeView === 'entertainment' ? 'text-sky-600 dark:text-sky-400 font-extrabold' : 'text-slate-500 hover:text-slate-900 dark:hover:text-white'}`}
+          onClick={() => navigateProtected('entertainment')}
+          className={`flex flex-col items-center justify-center gap-0.5 py-1.5 rounded-xl transition ${
+            activeView === 'entertainment'
+              ? 'text-sky-600 dark:text-sky-400 font-extrabold bg-sky-500/10'
+              : 'text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white font-semibold'
+          }`}
         >
           <PlayCircle className="w-5 h-5" />
           <span className="text-[10px]">বিনোদন</span>
@@ -2620,10 +3135,14 @@ export default function App() {
               navigateProtected(isAdmin ? 'admin' : 'dashboard');
             }
           }}
-          className={`flex flex-col items-center gap-1 px-3 py-1 rounded-xl transition ${activeView === 'admin' || activeView === 'dashboard' ? 'text-sky-600 dark:text-sky-400 font-extrabold' : 'text-slate-500 hover:text-slate-900 dark:hover:text-white'}`}
+          className={`flex flex-col items-center justify-center gap-0.5 py-1.5 rounded-xl transition ${
+            activeView === 'admin' || activeView === 'dashboard'
+              ? 'text-sky-600 dark:text-sky-400 font-extrabold bg-sky-500/10'
+              : 'text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white font-semibold'
+          }`}
         >
           <UserIcon className="w-5 h-5" />
-          <span className="text-[10px]">{currentUser ? (isAdmin ? 'অ্যাডমিন' : 'প্রোফাইল') : 'লগইন'}</span>
+          <span className="text-[10px] truncate max-w-[60px]">{currentUser ? (isAdmin ? 'অ্যাডমিন' : 'প্রোফাইল') : 'লগইন'}</span>
         </button>
       </nav>
 

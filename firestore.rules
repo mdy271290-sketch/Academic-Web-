@@ -159,7 +159,8 @@ service cloud.firestore {
       return data.keys().hasAll(['id', 'title', 'youtubeUrl', 'videoId', 'createdAt', 'updatedAt']) &&
         data.keys().hasOnly([
           'id', 'title', 'youtubeUrl', 'videoId', 'thumbnail', 'subject',
-          'instructor', 'description', 'createdAt', 'updatedAt'
+          'instructor', 'description', 'duration', 'playlistId', 'playlistTitle',
+          'playlistOrder', 'createdAt', 'updatedAt'
         ]) &&
         isValidId(data.id) &&
         data.title is string && data.title.size() >= 1 && data.title.size() <= 240 &&
@@ -169,6 +170,33 @@ service cloud.firestore {
         (!('subject' in data) || (data.subject is string && data.subject.size() <= 120)) &&
         (!('instructor' in data) || (data.instructor is string && data.instructor.size() <= 160)) &&
         (!('description' in data) || (data.description is string && data.description.size() <= 3000)) &&
+        (!('duration' in data) || (data.duration is string && data.duration.size() <= 40)) &&
+        (!('playlistId' in data) || (data.playlistId is string && data.playlistId.size() <= 128)) &&
+        (!('playlistTitle' in data) || (data.playlistTitle is string && data.playlistTitle.size() <= 240)) &&
+        (!('playlistOrder' in data) || (data.playlistOrder is number && data.playlistOrder >= 0)) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidYoutubePlaylist(data) {
+      return data.keys().hasAll(['id', 'playlistId', 'title', 'youtubeUrl', 'targetSection', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly([
+          'id', 'playlistId', 'title', 'channelTitle', 'thumbnail', 'youtubeUrl',
+          'targetSection', 'categoryId', 'subject', 'instructor', 'totalCount',
+          'importedCount', 'createdAt', 'updatedAt'
+        ]) &&
+        isValidId(data.id) &&
+        data.playlistId is string && data.playlistId.size() >= 4 && data.playlistId.size() <= 128 &&
+        data.title is string && data.title.size() >= 1 && data.title.size() <= 240 &&
+        (!('channelTitle' in data) || (data.channelTitle is string && data.channelTitle.size() <= 160)) &&
+        (!('thumbnail' in data) || (data.thumbnail is string && data.thumbnail.size() <= 750000)) &&
+        data.youtubeUrl is string && data.youtubeUrl.size() >= 5 && data.youtubeUrl.size() <= 500 &&
+        data.targetSection is string && data.targetSection in ['video-classes', 'entertainment'] &&
+        (!('categoryId' in data) || (data.categoryId is string && data.categoryId.size() <= 128)) &&
+        (!('subject' in data) || (data.subject is string && data.subject.size() <= 120)) &&
+        (!('instructor' in data) || (data.instructor is string && data.instructor.size() <= 160)) &&
+        (!('totalCount' in data) || (data.totalCount is number && data.totalCount >= 0)) &&
+        (!('importedCount' in data) || (data.importedCount is number && data.importedCount >= 0)) &&
         data.createdAt is timestamp &&
         data.updatedAt is timestamp;
     }
@@ -318,6 +346,7 @@ service cloud.firestore {
           'youtubeVideoId', 'youtubeUrl', 'storageUrl', 'categoryId',
           'categoryName', 'subTopic', 'duration', 'language', 'releaseDate',
           'publishStatus', 'featuredStatus', 'trendingStatus', 'recommendedStatus',
+          'playlistId', 'playlistTitle', 'playlistOrder',
           'views', 'createdAt', 'updatedAt'
         ]) &&
         isValidId(data.id) &&
@@ -338,6 +367,9 @@ service cloud.firestore {
         (!('featuredStatus' in data) || data.featuredStatus is bool) &&
         (!('trendingStatus' in data) || data.trendingStatus is bool) &&
         (!('recommendedStatus' in data) || data.recommendedStatus is bool) &&
+        (!('playlistId' in data) || (data.playlistId is string && data.playlistId.size() <= 128)) &&
+        (!('playlistTitle' in data) || (data.playlistTitle is string && data.playlistTitle.size() <= 240)) &&
+        (!('playlistOrder' in data) || (data.playlistOrder is number && data.playlistOrder >= 0)) &&
         (!('views' in data) || (data.views is number && data.views >= 0)) &&
         data.createdAt is timestamp &&
         data.updatedAt is timestamp;
@@ -423,8 +455,13 @@ service cloud.firestore {
       return data.keys().hasAll(['id', 'ownerUid', 'name', 'role', 'createdAt', 'updatedAt']) &&
         data.keys().hasOnly([
           'id', 'ownerUid', 'name', 'email', 'mobile', 'role', 'fatherName',
-          'motherName', 'institution', 'classLevel', 'department', 'subjects',
-          'createdAt', 'updatedAt'
+          'motherName', 'institution', 'classLevel', 'department', 'board',
+          'session', 'address', 'avatar', 'coverPhoto', 'bio', 'dreams',
+          'bestSubjects', 'skills', 'achievements', 'designation', 'experience',
+          'qualifications', 'subjects', 'teacherApproved', 'enrolledCourses',
+          'purchasedBooks', 'enrolledBatches', 'guardianConsent',
+          'showProfilePublicly', 'showAvatarPublicly', 'showInstitution',
+          'showAchievements', 'createdAt', 'updatedAt'
         ]) &&
         isValidId(data.id) &&
         isValidId(data.ownerUid) &&
@@ -437,7 +474,29 @@ service cloud.firestore {
         (!('institution' in data) || (data.institution is string && data.institution.size() <= 200)) &&
         (!('classLevel' in data) || (data.classLevel is string && data.classLevel.size() <= 80)) &&
         (!('department' in data) || (data.department is string && data.department.size() <= 60)) &&
+        (!('board' in data) || (data.board is string && data.board.size() <= 80)) &&
+        (!('session' in data) || (data.session is string && data.session.size() <= 40)) &&
+        (!('address' in data) || (data.address is string && data.address.size() <= 400)) &&
+        (!('avatar' in data) || (data.avatar is string && data.avatar.size() <= 750000)) &&
+        (!('coverPhoto' in data) || (data.coverPhoto is string && data.coverPhoto.size() <= 750000)) &&
+        (!('bio' in data) || (data.bio is string && data.bio.size() <= 2000)) &&
+        (!('dreams' in data) || (data.dreams is string && data.dreams.size() <= 400)) &&
+        (!('bestSubjects' in data) || (data.bestSubjects is list && data.bestSubjects.size() <= 30 && (data.bestSubjects.size() == 0 || data.bestSubjects[0] is string))) &&
+        (!('skills' in data) || (data.skills is list && data.skills.size() <= 40 && (data.skills.size() == 0 || data.skills[0] is string))) &&
+        (!('achievements' in data) || (data.achievements is list && data.achievements.size() <= 40 && (data.achievements.size() == 0 || data.achievements[0] is string))) &&
+        (!('designation' in data) || (data.designation is string && data.designation.size() <= 160)) &&
+        (!('experience' in data) || (data.experience is string && data.experience.size() <= 200)) &&
+        (!('qualifications' in data) || (data.qualifications is string && data.qualifications.size() <= 300)) &&
         (!('subjects' in data) || (data.subjects is list && data.subjects.size() <= 30 && (data.subjects.size() == 0 || data.subjects[0] is string))) &&
+        (!('teacherApproved' in data) || data.teacherApproved is bool) &&
+        (!('enrolledCourses' in data) || (data.enrolledCourses is list && data.enrolledCourses.size() <= 200 && (data.enrolledCourses.size() == 0 || data.enrolledCourses[0] is string))) &&
+        (!('purchasedBooks' in data) || (data.purchasedBooks is list && data.purchasedBooks.size() <= 200 && (data.purchasedBooks.size() == 0 || data.purchasedBooks[0] is string))) &&
+        (!('enrolledBatches' in data) || (data.enrolledBatches is list && data.enrolledBatches.size() <= 100 && (data.enrolledBatches.size() == 0 || data.enrolledBatches[0] is string))) &&
+        (!('guardianConsent' in data) || data.guardianConsent is bool) &&
+        (!('showProfilePublicly' in data) || data.showProfilePublicly is bool) &&
+        (!('showAvatarPublicly' in data) || data.showAvatarPublicly is bool) &&
+        (!('showInstitution' in data) || data.showInstitution is bool) &&
+        (!('showAchievements' in data) || data.showAchievements is bool) &&
         data.createdAt is timestamp &&
         data.updatedAt is timestamp;
     }
@@ -574,7 +633,7 @@ service cloud.firestore {
       allow list: if resource.data.status == 'Published' || isBootstrappedAdmin();
       allow create: if isAdmin() && isValidId(courseId) && isValidCourse(incoming()) && incoming().createdAt == request.time && incoming().updatedAt == request.time;
       allow update: if isAdmin() && isValidId(courseId) && isValidCourse(incoming()) && incoming().createdAt == existing().createdAt && incoming().updatedAt == request.time &&
-        incoming().diff(existing()).affectedKeys().hasOnly(['title', 'category', 'instructor', 'thumbnail', 'price', 'originalPrice', 'lessonsCount', 'duration', 'description', 'status', 'updatedAt']);
+        incoming().diff(existing()).affectedKeys().hasOnly(['title', 'category', 'instructor', 'instructorId', 'thumbnail', 'price', 'originalPrice', 'lessonsCount', 'duration', 'description', 'status', 'updatedAt']);
       allow delete: if isAdmin() && isValidId(courseId);
     }
 
@@ -592,7 +651,7 @@ service cloud.firestore {
       allow list: if resource.data.status == 'Published' || isBootstrappedAdmin();
       allow create: if isAdmin() && isValidId(bookId) && isValidReaderBook(incoming()) && incoming().createdAt == request.time && incoming().updatedAt == request.time;
       allow update: if isAdmin() && isValidId(bookId) && isValidReaderBook(incoming()) && incoming().createdAt == existing().createdAt && incoming().updatedAt == request.time &&
-        incoming().diff(existing()).affectedKeys().hasOnly(['title', 'author', 'publisher', 'category', 'type', 'cover', 'description', 'content', 'externalUrl', 'downloads', 'status', 'updatedAt']);
+        incoming().diff(existing()).affectedKeys().hasOnly(['title', 'author', 'publisher', 'category', 'type', 'cover', 'description', 'content', 'externalUrl', 'downloads', 'addedBy', 'status', 'updatedAt']);
       allow delete: if isAdmin() && isValidId(bookId);
     }
 
@@ -601,8 +660,17 @@ service cloud.firestore {
       allow list: if resource.data.videoId is string;
       allow create: if isAdmin() && isValidId(videoId) && isValidVideoClass(incoming()) && incoming().createdAt == request.time && incoming().updatedAt == request.time;
       allow update: if isAdmin() && isValidId(videoId) && isValidVideoClass(incoming()) && incoming().createdAt == existing().createdAt && incoming().updatedAt == request.time &&
-        incoming().diff(existing()).affectedKeys().hasOnly(['title', 'youtubeUrl', 'videoId', 'thumbnail', 'subject', 'instructor', 'description', 'updatedAt']);
+        incoming().diff(existing()).affectedKeys().hasOnly(['title', 'youtubeUrl', 'videoId', 'thumbnail', 'subject', 'instructor', 'description', 'duration', 'playlistId', 'playlistTitle', 'playlistOrder', 'updatedAt']);
       allow delete: if isAdmin() && isValidId(videoId);
+    }
+
+    match /youtube_playlists/{playlistDocId} {
+      allow get: if isValidId(playlistDocId);
+      allow list: if resource.data.playlistId is string;
+      allow create: if isAdmin() && isValidId(playlistDocId) && isValidYoutubePlaylist(incoming()) && incoming().createdAt == request.time && incoming().updatedAt == request.time;
+      allow update: if isAdmin() && isValidId(playlistDocId) && isValidYoutubePlaylist(incoming()) && incoming().createdAt == existing().createdAt && incoming().updatedAt == request.time &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['title', 'channelTitle', 'thumbnail', 'youtubeUrl', 'targetSection', 'categoryId', 'subject', 'instructor', 'totalCount', 'importedCount', 'updatedAt']);
+      allow delete: if isAdmin() && isValidId(playlistDocId);
     }
 
     match /cloth_products/{productId} {
@@ -646,7 +714,7 @@ service cloud.firestore {
       allow list: if resource.data.status is string;
       allow create: if isAdmin() && isValidId(examId) && isValidExam(incoming()) && incoming().createdAt == request.time && incoming().updatedAt == request.time;
       allow update: if isAdmin() && isValidId(examId) && isValidExam(incoming()) && incoming().createdAt == existing().createdAt && incoming().updatedAt == request.time &&
-        incoming().diff(existing()).affectedKeys().hasOnly(['title', 'subject', 'totalMarks', 'durationMinutes', 'questions', 'status', 'updatedAt']);
+        incoming().diff(existing()).affectedKeys().hasOnly(['title', 'subject', 'totalMarks', 'durationMinutes', 'questions', 'createdBy', 'status', 'updatedAt']);
       allow delete: if isAdmin() && isValidId(examId);
     }
 
@@ -663,7 +731,7 @@ service cloud.firestore {
       allow get: if isValidId(postId) && (existing().status == 'Published' || isAdmin() || (isVerifiedUser() && existing().ownerUid == request.auth.uid));
       allow list: if resource.data.status == 'Published' || isBootstrappedAdmin() || (isVerifiedUser() && resource.data.ownerUid == request.auth.uid);
       allow create: if isVerifiedUser() && isValidId(postId) && isValidPost(incoming()) &&
-        incoming().ownerUid == request.auth.uid &&
+        (incoming().ownerUid == request.auth.uid || isAdmin()) &&
         incoming().createdAt == request.time && incoming().updatedAt == request.time &&
         (isAdmin() || incoming().status == 'Published');
       allow update: if isVerifiedUser() && isValidId(postId) && isValidPost(incoming()) &&
@@ -695,7 +763,8 @@ service cloud.firestore {
           'title', 'description', 'thumbnailUrl', 'videoSource', 'youtubeVideoId',
           'youtubeUrl', 'storageUrl', 'categoryId', 'categoryName', 'subTopic',
           'duration', 'language', 'releaseDate', 'publishStatus', 'featuredStatus',
-          'trendingStatus', 'recommendedStatus', 'views', 'updatedAt'
+          'trendingStatus', 'recommendedStatus', 'playlistId', 'playlistTitle',
+          'playlistOrder', 'views', 'updatedAt'
         ]);
       allow delete: if isAdmin() && isValidId(videoId);
     }
@@ -741,7 +810,7 @@ service cloud.firestore {
       allow get: if isValidId(subId) && (existing().moderationStatus == 'Approved' || isAdmin() || (isVerifiedUser() && existing().ownerUid == request.auth.uid));
       allow list: if resource.data.moderationStatus == 'Approved' || isBootstrappedAdmin() || (isVerifiedUser() && resource.data.ownerUid == request.auth.uid);
       allow create: if isVerifiedUser() && isValidId(subId) && isValidSkillSubmission(incoming()) &&
-        incoming().ownerUid == request.auth.uid &&
+        (incoming().ownerUid == request.auth.uid || isAdmin()) &&
         incoming().createdAt == request.time && incoming().updatedAt == request.time &&
         (isAdmin() || incoming().moderationStatus in ['Pending', 'Draft']);
       allow update: if isVerifiedUser() && isValidId(subId) && isValidSkillSubmission(incoming()) &&
@@ -760,17 +829,37 @@ service cloud.firestore {
       allow get: if isValidId(userId) && (isAdmin() || (isVerifiedUser() && existing().ownerUid == request.auth.uid));
       allow list: if isBootstrappedAdmin() || (isVerifiedUser() && resource.data.ownerUid == request.auth.uid);
       allow create: if isVerifiedUser() && isValidId(userId) && isValidUserProfile(incoming()) &&
-        incoming().ownerUid == request.auth.uid &&
+        (incoming().ownerUid == request.auth.uid || isAdmin()) &&
         incoming().createdAt == request.time && incoming().updatedAt == request.time &&
-        (isAdmin() || incoming().role in ['Student', 'Teacher']);
+        (
+          isAdmin() ||
+          (
+            incoming().role in ['Student', 'Teacher'] &&
+            (!('teacherApproved' in incoming()) || incoming().role == 'Teacher' || incoming().teacherApproved == false) &&
+            (!('enrolledCourses' in incoming()) || incoming().enrolledCourses.size() == 0) &&
+            (!('purchasedBooks' in incoming()) || incoming().purchasedBooks.size() == 0) &&
+            (!('enrolledBatches' in incoming()) || incoming().enrolledBatches.size() == 0)
+          )
+        );
       allow update: if isVerifiedUser() && isValidId(userId) && isValidUserProfile(incoming()) &&
         incoming().ownerUid == existing().ownerUid &&
         incoming().createdAt == existing().createdAt &&
         incoming().updatedAt == request.time &&
         (
           isAdmin() ||
-          (existing().ownerUid == request.auth.uid && incoming().role == existing().role &&
-           incoming().diff(existing()).affectedKeys().hasOnly(['name', 'mobile', 'fatherName', 'motherName', 'institution', 'classLevel', 'department', 'subjects', 'updatedAt']))
+          (
+            existing().ownerUid == request.auth.uid &&
+            incoming().role == existing().role &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'name', 'mobile', 'fatherName', 'motherName', 'institution',
+              'classLevel', 'department', 'board', 'session', 'address',
+              'avatar', 'coverPhoto', 'bio', 'dreams', 'bestSubjects',
+              'skills', 'achievements', 'designation', 'experience',
+              'qualifications', 'subjects', 'guardianConsent',
+              'showProfilePublicly', 'showAvatarPublicly', 'showInstitution',
+              'showAchievements', 'updatedAt'
+            ])
+          )
         );
       allow delete: if isAdmin() && isValidId(userId);
     }
@@ -779,7 +868,7 @@ service cloud.firestore {
       allow get: if isValidId(userId) && (existing().showProfilePublicly == true || isAdmin() || (isVerifiedUser() && existing().ownerUid == request.auth.uid));
       allow list: if resource.data.showProfilePublicly == true || isBootstrappedAdmin() || (isVerifiedUser() && resource.data.ownerUid == request.auth.uid);
       allow create: if isVerifiedUser() && isValidId(userId) && isValidPublicProfile(incoming()) &&
-        incoming().ownerUid == request.auth.uid &&
+        (incoming().ownerUid == request.auth.uid || isAdmin()) &&
         incoming().createdAt == request.time && incoming().updatedAt == request.time &&
         (isAdmin() || incoming().role in ['Student', 'Teacher']);
       allow update: if isVerifiedUser() && isValidId(userId) && isValidPublicProfile(incoming()) &&
@@ -797,15 +886,13 @@ service cloud.firestore {
       allow get: if isValidId(orderId) && (isAdmin() || (isVerifiedUser() && existing().ownerUid == request.auth.uid));
       allow list: if isBootstrappedAdmin() || (isVerifiedUser() && resource.data.ownerUid == request.auth.uid);
       allow create: if isVerifiedUser() && isValidId(orderId) && isValidCustomerOrder(incoming()) &&
-        incoming().ownerUid == request.auth.uid &&
+        (incoming().ownerUid == request.auth.uid || isAdmin()) &&
         incoming().createdAt == request.time && incoming().updatedAt == request.time &&
-        (isAdmin() || incoming().status == 'Pending Verification');
+        (isAdmin() || incoming().status == 'Pending Verification' || (incoming().amount == 0 && incoming().itemType in ['course', 'book', 'batch'] && incoming().status == 'Verified'));
       allow update: if isAdmin() && isValidId(orderId) && isValidCustomerOrder(incoming()) &&
         incoming().ownerUid == existing().ownerUid &&
         incoming().createdAt == existing().createdAt &&
-        incoming().updatedAt == request.time &&
-        (existing().status == 'Pending Verification' || isAdmin()) &&
-        incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt']);
+        incoming().updatedAt == request.time;
       allow delete: if isAdmin() && isValidId(orderId);
     }
 
@@ -813,15 +900,13 @@ service cloud.firestore {
       allow get: if isValidId(inquiryId) && (isAdmin() || (isVerifiedUser() && existing().ownerUid == request.auth.uid));
       allow list: if isBootstrappedAdmin() || (isVerifiedUser() && resource.data.ownerUid == request.auth.uid);
       allow create: if isVerifiedUser() && isValidId(inquiryId) && isValidCustomerInquiry(incoming()) &&
-        incoming().ownerUid == request.auth.uid &&
+        (incoming().ownerUid == request.auth.uid || isAdmin()) &&
         incoming().createdAt == request.time && incoming().updatedAt == request.time &&
         (isAdmin() || incoming().status == 'New');
       allow update: if isAdmin() && isValidId(inquiryId) && isValidCustomerInquiry(incoming()) &&
         incoming().ownerUid == existing().ownerUid &&
         incoming().createdAt == existing().createdAt &&
-        incoming().updatedAt == request.time &&
-        (existing().status != 'Resolved' || isAdmin()) &&
-        incoming().diff(existing()).affectedKeys().hasOnly(['status', 'adminNote', 'updatedAt']);
+        incoming().updatedAt == request.time;
       allow delete: if isAdmin() && isValidId(inquiryId);
     }
   }

@@ -4,19 +4,34 @@ import {
   FileText, Bell, Activity, Plus, Trash2, Check, X, Upload, BookOpenCheck,
   GraduationCap, Wand2, Newspaper, Eye, Sparkles, PlayCircle, ShoppingBag, Smartphone,
   Briefcase, Star, Flag, Edit3, Archive, Search, Cloud, CloudOff, RefreshCw, Download,
-  MessageSquare, Phone, Mail, AlertTriangle, CheckCircle2
+  MessageSquare, Phone, Mail, AlertTriangle, CheckCircle2, ListVideo
 } from 'lucide-react';
 import { onAuthStateChanged } from 'firebase/auth';
-import { auth, isFirebaseBootstrappedAdmin, signInWithFirebaseGoogle, AUTHORIZED_ADMIN_EMAILS } from '../firebase';
+import { auth, isFirebaseBootstrappedAdmin, signInWithFirebaseGoogle, AUTHORIZED_ADMIN_EMAILS, uploadFileToCloudStorage } from '../firebase';
 import {
   syncAdminOverviewToCloud,
   pullFullAdminSnapshotFromCloud,
   deleteCloudItem,
+  syncCourseToCloud,
+  syncAcademicBookToCloud,
+  syncVideoClassToCloud,
+  syncClothProductToCloud,
+  syncResourceToCloud,
+  syncOfflineBranchToCloud,
+  syncOfflineBatchToCloud,
+  syncExamToCloud,
+  syncNotificationToCloud,
+  syncAcademySettingsToCloud,
+  syncSkillCategoryToCloud,
+  syncSkillSubmissionDirectToCloud,
+  syncUserProfileDirectToCloud,
+  syncOrderDirectToCloud,
 } from '../utils/cloudSync';
+import { loadAdminVault, loadPublicVault, saveAdminVault, purgeDeletedItemFromVaults, getPendingCloudDeletes } from '../utils/localVault';
 import {
-  User, Course, AcademicBook, OfflineBranch, OfflineBatch, Payment, AcademySettings, VideoClass, ClothProduct,
+  User, Course, AcademicBook, ReaderBook, OfflineBranch, OfflineBatch, Payment, AcademySettings, VideoClass, ClothProduct,
   SkillSubmission, SkillCategoryGroup, CustomSkillRequest, SkillReport,
-  CustomerInquiry, Exam, ExamQuestion, Resource, NotificationItem
+  CustomerInquiry, Exam, ExamQuestion, Resource, NotificationItem, YoutubePlaylistRecord
 } from '../types';
 import {
   generateBookCoverDataUrl,
@@ -27,6 +42,9 @@ import {
 } from '../utils/coverGenerator';
 import { ArticleEditorModal } from './ArticleEditorModal';
 import { AdminEntertainmentManager } from './AdminEntertainmentManager';
+import { ConfirmDeleteModal } from './ConfirmDeleteModal';
+import { PlaylistUploadPanel } from './PlaylistUploadPanel';
+import { YouTubeInternalPlayer } from './YouTubeInternalPlayer';
 import { DEFAULT_ENTERTAINMENT_CATEGORIES, DEFAULT_ENTERTAINMENT_FEATURED } from '../data/entertainmentCategories';
 
 interface AdminDashboardProps {
@@ -60,6 +78,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   const [cloudSyncing, setCloudSyncing] = useState(false);
   const [lastSyncedAt, setLastSyncedAt] = useState<string>('');
   const hasAutoHydratedRef = useRef(false);
+  const hasVaultHydratedRef = useRef(false);
 
   // Student Skills Management states
   const [skillSubTab, setSkillSubTab] = useState<'works' | 'categories' | 'reports' | 'stats'>('works');
@@ -90,6 +109,17 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   }>({ title: '', author: '', publisher: '', subject: '', class: 'HSC', sector: 'একাডেমিক বই', price: 0, description: '', cover: '', pdfData: '' });
   const [newVideoClass, setNewVideoClass] = useState({ youtubeUrl: '', title: '', thumbnail: '', subject: 'HSC / SSC', instructor: '', description: '' });
   const [parsingYoutube, setParsingYoutube] = useState(false);
+  const [videoUploadMode, setVideoUploadMode] = useState<'single' | 'playlist'>('single');
+  const [adminVideoPlaylistFilter, setAdminVideoPlaylistFilter] = useState<string>('all');
+  const [previewAdminVideoClass, setPreviewAdminVideoClass] = useState<VideoClass | null>(null);
+  const [pendingDeleteTarget, setPendingDeleteTarget] = useState<{
+    type: 'academicBook' | 'readerBook' | 'videoClass';
+    id: string;
+    title: string;
+    itemTypeLabel: string;
+    extraWarning?: string;
+  } | null>(null);
+  const [isDeletingTarget, setIsDeletingTarget] = useState(false);
   const [newCloth, setNewCloth] = useState({ name: '', category: 'T-Shirt', price: 450, originalPrice: 550, sizes: 'M, L, XL, XXL', color: 'Black', image: '', description: '' });
   const [newResource, setNewResource] = useState({ title: '', category: 'Class Notes', class: 'HSC', size: 'PDF', content: '', fileData: '' });
   const [newBranch, setNewBranch] = useState({ name: '', address: '', phone: '', rooms: '', notice: '' });
@@ -154,6 +184,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       }
       setData(json);
       setSettingsForm(json.academySettings);
+      saveAdminVault(json).catch(() => undefined);
       if (syncAfterLoad && isFirebaseBootstrappedAdmin()) {
         setCloudSyncing(true);
         try {
@@ -177,6 +208,90 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       setLoading(false);
     }
   };
+
+  // Auto-restore from browser IndexedDB vaults if server restarted after ephemeral container reset
+  useEffect(() => {
+    if (!data || hasVaultHydratedRef.current) return;
+    hasVaultHydratedRef.current = true;
+    (async () => {
+      try {
+        const [localVault, publicVault, pendingDeletes] = await Promise.all([
+          loadAdminVault(),
+          loadPublicVault(),
+          getPendingCloudDeletes().catch(() => []),
+        ]);
+        if (!localVault && !publicVault) return;
+
+        const deletedByCol = new Map<string, Set<string>>();
+        for (const d of pendingDeletes || []) {
+          if (!deletedByCol.has(d.collection)) deletedByCol.set(d.collection, new Set());
+          deletedByCol.get(d.collection)!.add(d.id);
+        }
+
+        const collectMissing = (key: string, cloudCol?: string) => {
+          const serverItems = Array.isArray(data[key]) ? data[key] : [];
+          const serverIds = new Set(serverItems.map((x: any) => x?.id).filter(Boolean));
+          const delSet = cloudCol ? deletedByCol.get(cloudCol) : undefined;
+          const map = new Map<string, any>();
+          for (const source of [publicVault?.[key], localVault?.[key]]) {
+            if (!Array.isArray(source)) continue;
+            for (const item of source) {
+              if (!item || typeof item.id !== 'string') continue;
+              if (serverIds.has(item.id)) continue;
+              if (delSet && delSet.has(item.id)) continue;
+              map.set(item.id, item);
+            }
+          }
+          return Array.from(map.values());
+        };
+
+        const restorePayload: Record<string, any> = { replace: false };
+        const collectionMappings: Array<[string, string | undefined]> = [
+          ['courses', 'courses'],
+          ['academicBooks', 'academic_books'],
+          ['readerBooks', 'reader_books'],
+          ['posts', 'posts'],
+          ['videoClasses', 'video_classes'],
+          ['youtubePlaylists', 'youtube_playlists'],
+          ['clothProducts', 'cloth_products'],
+          ['resources', 'resources'],
+          ['offlineBranches', 'offline_branches'],
+          ['offlineBatches', 'offline_batches'],
+          ['exams', 'exams'],
+          ['notifications', 'notifications'],
+          ['skillSubmissions', 'skill_submissions'],
+          ['entertainmentVideos', 'entertainment_videos'],
+          ['entertainmentSeries', 'entertainment_series'],
+          ['entertainmentEpisodes', 'entertainment_episodes'],
+          ['customerInquiries', 'customer_inquiries'],
+          ['payments', 'customer_orders'],
+          ['users', 'users'],
+        ];
+
+        let hasAnyMissing = false;
+        for (const [key, cloudCol] of collectionMappings) {
+          const missing = collectMissing(key, cloudCol);
+          if (missing.length > 0) {
+            restorePayload[key] = missing;
+            hasAnyMissing = true;
+          }
+        }
+
+        if (!hasAnyMissing) return;
+        const restoreRes = await fetch('/api/admin/restore-from-cloud', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${authToken}` },
+          body: JSON.stringify(restorePayload),
+        });
+        if (restoreRes.ok) {
+          await loadOverview(isFirebaseBootstrappedAdmin());
+          onRefreshPublic();
+        }
+      } catch {
+        // non-fatal vault restore
+      }
+    })();
+  }, [Boolean(data)]);
 
   // Auto-merge cloud data on first connect so data added before container restarts is never lost
   useEffect(() => {
@@ -256,7 +371,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     try {
       const fresh = (await loadOverview(false)) || data;
       if (fresh) {
-        const res = await syncAdminOverviewToCloud(fresh, { pruneOrphans: true });
+        const res = await syncAdminOverviewToCloud(fresh);
         setLastSyncedAt(new Date().toLocaleTimeString());
         onNotify(`সফলভাবে ${res.syncedCount}টি তথ্য স্থায়ী Google ক্লাউডে সংরক্ষণ করা হয়েছে!`);
       }
@@ -303,8 +418,9 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       });
       const json = await res.json();
       if (res.ok && json.success) {
+        if (json.user) await syncUserProfileDirectToCloud(json.user);
         onNotify(`রোল পরিবর্তন করে ${role} করা হয়েছে।`);
-        await loadOverview(true);
+        await loadOverview(false);
         onRefreshPublic();
       } else {
         onNotify(json.message || 'রোল পরিবর্তন ব্যর্থ হয়েছে।');
@@ -324,9 +440,13 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       });
       const json = await res.json();
       if (res.ok && json.success) {
+        if (json.course) {
+          const cloudRes = await syncCourseToCloud(json.course);
+          if (!cloudRes.ok) onNotify('কোর্স সার্ভারে সেভ হয়েছে, তবে ক্লাউড সিঙ্কে সতর্কতা ছিল।');
+        }
         onNotify('কোর্স স্থায়ীভাবে প্রকাশিত হয়েছে!');
         setNewCourse({ title: '', category: 'HSC', price: 0, originalPrice: 0, lessonsCount: 20, duration: '3 Months', description: '', thumbnail: '' });
-        await loadOverview(true);
+        await loadOverview(false);
         onRefreshPublic();
       } else {
         onNotify(json.message || 'কোর্স যোগ করা যায়নি।');
@@ -344,6 +464,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       });
       const json = await res.json();
       if (res.ok && json.success) {
+        await purgeDeletedItemFromVaults('courses', courseId);
         await deleteCloudItem('courses', courseId);
         onNotify('কোর্স স্থায়ীভাবে মুছে ফেলা হয়েছে।');
         await loadOverview(true);
@@ -372,9 +493,12 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       });
       const json = await res.json();
       if (res.ok && json.success) {
+        if (json.book) {
+          await syncAcademicBookToCloud(json.book);
+        }
         onNotify('একাডেমিক বই স্থায়ীভাবে প্রকাশিত হয়েছে!');
         setNewBook({ title: '', author: '', publisher: '', subject: '', class: 'HSC', sector: 'একাডেমিক বই', price: 0, description: '', cover: '', pdfData: '' });
-        await loadOverview(true);
+        await loadOverview(false);
         onRefreshPublic();
       } else {
         onNotify(json.message || 'বই যোগ করা যায়নি।');
@@ -392,8 +516,9 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       });
       const json = await res.json();
       if (res.ok && json.success) {
+        await purgeDeletedItemFromVaults('academicBooks', bookId);
         await deleteCloudItem('academic_books', bookId);
-        onNotify('একাডেমিক বই স্থায়ীভাবে মুছে ফেলা হয়েছে।');
+        onNotify(json.message || 'একাডেমিক বই স্থায়ীভাবে মুছে ফেলা হয়েছে।');
         await loadOverview(true);
         onRefreshPublic();
       } else {
@@ -401,6 +526,65 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       }
     } catch {
       onNotify('সার্ভার ত্রুটি হয়েছে।');
+    }
+  };
+
+  const deleteReaderBook = async (bookId: string) => {
+    try {
+      const res = await fetch(`/api/admin/reader-books/${bookId}`, {
+        method: 'DELETE',
+        headers: { Authorization: `Bearer ${authToken}` },
+      });
+      const json = await res.json();
+      if (res.ok && json.success) {
+        await purgeDeletedItemFromVaults('readerBooks', bookId);
+        await deleteCloudItem('reader_books', bookId);
+        onNotify(json.message || 'বইটি স্থায়ীভাবে মুছে ফেলা হয়েছে।');
+        await loadOverview(true);
+        onRefreshPublic();
+      } else {
+        onNotify(json.message || 'বই মুছা যায়নি।');
+      }
+    } catch {
+      onNotify('সার্ভার ত্রুটি হয়েছে।');
+    }
+  };
+
+  const deleteVideoClassConfirmed = async (vcId: string) => {
+    try {
+      const res = await fetch(`/api/admin/video-classes/${vcId}`, {
+        method: 'DELETE',
+        headers: { Authorization: `Bearer ${authToken}` },
+      });
+      const json = await res.json();
+      if (res.ok && json.success) {
+        await purgeDeletedItemFromVaults('videoClasses', vcId);
+        await deleteCloudItem('video_classes', vcId);
+        onNotify(json.message || 'ভিডিও ক্লাস স্থায়ীভাবে মুছে ফেলা হয়েছে।');
+        await loadOverview(true);
+        onRefreshPublic();
+      } else {
+        onNotify(json.message || 'ভিডিও ক্লাস মুছা যায়নি।');
+      }
+    } catch {
+      onNotify('সার্ভার ত্রুটি হয়েছে।');
+    }
+  };
+
+  const executeConfirmedDelete = async () => {
+    if (!pendingDeleteTarget) return;
+    setIsDeletingTarget(true);
+    try {
+      if (pendingDeleteTarget.type === 'academicBook') {
+        await deleteAcademicBook(pendingDeleteTarget.id);
+      } else if (pendingDeleteTarget.type === 'readerBook') {
+        await deleteReaderBook(pendingDeleteTarget.id);
+      } else if (pendingDeleteTarget.type === 'videoClass') {
+        await deleteVideoClassConfirmed(pendingDeleteTarget.id);
+      }
+      setPendingDeleteTarget(null);
+    } finally {
+      setIsDeletingTarget(false);
     }
   };
 
@@ -443,9 +627,12 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       });
       const json = await res.json();
       if (res.ok && json.success) {
+        if (json.videoClass) {
+          await syncVideoClassToCloud(json.videoClass);
+        }
         onNotify('গুরুত্বপূর্ণ ভিডিও ক্লাস স্থায়ীভাবে প্রকাশিত হয়েছে!');
         setNewVideoClass({ youtubeUrl: '', title: '', thumbnail: '', subject: 'HSC / SSC', instructor: '', description: '' });
-        await loadOverview(true);
+        await loadOverview(false);
         onRefreshPublic();
       } else {
         onNotify(json.message || 'ভিডিও ক্লাস যোগ করা যায়নি।');
@@ -465,9 +652,12 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       });
       const json = await res.json();
       if (res.ok && json.success) {
+        if (json.product) {
+          await syncClothProductToCloud(json.product);
+        }
         onNotify('ক্লোথ স্টোরে নতুন পোশাক স্থায়ীভাবে যুক্ত হয়েছে!');
         setNewCloth({ name: '', category: 'T-Shirt', price: 450, originalPrice: 550, sizes: 'M, L, XL, XXL', color: 'Black', image: '', description: '' });
-        await loadOverview(true);
+        await loadOverview(false);
         onRefreshPublic();
       } else {
         onNotify(json.message || 'প্রোডাক্ট যোগ করা যায়নি।');
@@ -487,9 +677,12 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       });
       const json = await res.json();
       if (res.ok && json.success) {
+        if (json.resource) {
+          await syncResourceToCloud(json.resource);
+        }
         onNotify('ফ্রি রিসোর্স স্থায়ীভাবে যুক্ত হয়েছে!');
         setNewResource({ title: '', category: 'Class Notes', class: 'HSC', size: 'PDF', content: '', fileData: '' });
-        await loadOverview(true);
+        await loadOverview(false);
         onRefreshPublic();
       } else {
         onNotify(json.message || 'রিসোর্স যোগ করা যায়নি।');
@@ -507,9 +700,10 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       });
       const json = await res.json();
       if (res.ok && json.success) {
+        await purgeDeletedItemFromVaults('resources', resId);
         await deleteCloudItem('resources', resId);
         onNotify('রিসোর্স মুছে ফেলা হয়েছে।');
-        await loadOverview(true);
+        await loadOverview(false);
         onRefreshPublic();
       } else {
         onNotify(json.message || 'রিসোর্স মুছা যায়নি।');
@@ -529,9 +723,12 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       });
       const json = await res.json();
       if (res.ok && json.success) {
+        if (json.branch) {
+          await syncOfflineBranchToCloud(json.branch);
+        }
         onNotify('নতুন অফলাইন ব্রাঞ্চ স্থায়ীভাবে যুক্ত হয়েছে!');
         setNewBranch({ name: '', address: '', phone: '', rooms: '', notice: '' });
-        await loadOverview(true);
+        await loadOverview(false);
         onRefreshPublic();
       } else {
         onNotify(json.message || 'ব্রাঞ্চ যোগ করা যায়নি।');
@@ -551,9 +748,12 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       });
       const json = await res.json();
       if (res.ok && json.success) {
+        if (json.batch) {
+          await syncOfflineBatchToCloud(json.batch);
+        }
         onNotify('নতুন অফলাইন ব্যাচ স্থায়ীভাবে যুক্ত হয়েছে!');
         setNewBatch({ name: '', branch: '', room: '', instructor: '', schedule: '', capacity: 40, monthlyFee: 0 });
-        await loadOverview(true);
+        await loadOverview(false);
         onRefreshPublic();
       } else {
         onNotify(json.message || 'ব্যাচ যোগ করা যায়নি।');
@@ -608,10 +808,13 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       });
       const json = await res.json();
       if (res.ok && json.success) {
+        if (json.exam) {
+          await syncExamToCloud(json.exam);
+        }
         onNotify('নতুন পরীক্ষা স্থায়ীভাবে প্রকাশিত হয়েছে!');
         setNewExam({ title: '', subject: '', totalMarks: 10, durationMinutes: 20, qText: '', opt0: '', opt1: '', opt2: '', opt3: '', correctIndex: 0 });
         setDraftExamQuestions([]);
-        await loadOverview(true);
+        await loadOverview(false);
         onRefreshPublic();
       } else {
         onNotify(json.message || 'পরীক্ষা তৈরি করা যায়নি।');
@@ -629,6 +832,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       });
       const json = await res.json();
       if (res.ok && json.success) {
+        await purgeDeletedItemFromVaults('exams', examId);
         await deleteCloudItem('exams', examId);
         await deleteCloudItem('exam_answer_keys', examId);
         onNotify('পরীক্ষাটি মুছে ফেলা হয়েছে।');
@@ -651,8 +855,9 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       });
       const json = await res.json();
       if (res.ok && json.success) {
+        if (json.payment) await syncOrderDirectToCloud(json.payment);
         onNotify(`পেমেন্ট ${status === 'Verified' ? 'অনুমোদিত' : 'বাতিল'} হয়েছে।`);
-        await loadOverview(true);
+        await loadOverview(false);
         onRefreshPublic();
       } else {
         onNotify(json.message || 'পেমেন্ট আপডেট করা যায়নি।');
@@ -671,8 +876,9 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       });
       const json = await res.json();
       if (res.ok && json.success) {
+        if (json.course) await syncCourseToCloud(json.course);
         onNotify(`কোর্স ${status === 'Published' ? 'অনুমোদিত' : 'বাতিল'} হয়েছে।`);
-        await loadOverview(true);
+        await loadOverview(false);
         onRefreshPublic();
       } else {
         onNotify(json.message || 'কোর্স আপডেট করা যায়নি।');
@@ -691,8 +897,9 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       });
       const json = await res.json();
       if (res.ok && json.success) {
+        if (json.book) await syncAcademicBookToCloud(json.book);
         onNotify(`বই ${status === 'Published' ? 'অনুমোদিত' : 'বাতিল'} হয়েছে।`);
-        await loadOverview(true);
+        await loadOverview(false);
         onRefreshPublic();
       } else {
         onNotify(json.message || 'বই আপডেট করা যায়নি।');
@@ -712,9 +919,10 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       });
       const json = await res.json();
       if (res.ok && json.success) {
+        if (json.notification) await syncNotificationToCloud(json.notification);
         onNotify('নোটিশ স্থায়ীভাবে পাঠানো হয়েছে!');
         setNewNotif({ title: '', message: '', audience: 'All' });
-        await loadOverview(true);
+        await loadOverview(false);
         onRefreshPublic();
       } else {
         onNotify(json.message || 'নোটিশ পাঠানো যায়নি।');
@@ -732,6 +940,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       });
       const json = await res.json();
       if (res.ok && json.success) {
+        await purgeDeletedItemFromVaults('notifications', notifId);
         await deleteCloudItem('notifications', notifId);
         onNotify('নোটিশ মুছে ফেলা হয়েছে।');
         await loadOverview(true);
@@ -772,6 +981,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       });
       const json = await res.json();
       if (res.ok && json.success) {
+        await purgeDeletedItemFromVaults('customerInquiries', inqId);
         await deleteCloudItem('customer_inquiries', inqId);
         onNotify('গ্রাহকের তথ্য মুছে ফেলা হয়েছে।');
         await loadOverview(true);
@@ -793,8 +1003,11 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       });
       const json = await res.json();
       if (res.ok && json.success) {
+        if (json.academySettings) {
+          await syncAcademySettingsToCloud(json.academySettings, data?.entertainmentFeaturedContent);
+        }
         onNotify('অ্যাকাডেমি সেটিংস ও যোগাযোগের তথ্য স্থায়ীভাবে সংরক্ষিত হয়েছে!');
-        await loadOverview(true);
+        await loadOverview(false);
         onRefreshPublic();
       } else {
         onNotify(json.message || 'সেটিংস সংরক্ষণ ব্যর্থ হয়েছে।');
@@ -819,6 +1032,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       });
       const json = await res.json();
       if (res.ok && json.success) {
+        await purgeDeletedItemFromVaults('posts', postId);
         await deleteCloudItem('posts', postId);
         onNotify('আর্টিকেল/ব্লগ মুছে ফেলা হয়েছে।');
         await loadOverview(true);
@@ -853,8 +1067,9 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       });
       const json = await res.json();
       if (res.ok && json.success) {
+        if (json.submission) await syncSkillSubmissionDirectToCloud(json.submission);
         onNotify(successMsg);
-        await loadOverview(true);
+        await loadOverview(false);
         onRefreshPublic();
       } else {
         onNotify(json.message || 'আপডেট করা যায়নি।');
@@ -872,10 +1087,11 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       });
       const json = await res.json();
       if (res.ok && json.success) {
+        await purgeDeletedItemFromVaults('skillSubmissions', id);
         await deleteCloudItem('skill_submissions', id);
         setConfirmDeleteSkillId(null);
         onNotify('শিক্ষার্থীর কাজটি স্থায়ীভাবে মুছে ফেলা হয়েছে।');
-        await loadOverview(true);
+        await loadOverview(false);
         onRefreshPublic();
       } else {
         onNotify(json.message || 'কাজটি মুছা যায়নি।');
@@ -895,9 +1111,10 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       });
       const json = await res.json();
       if (res.ok && json.success) {
+        if (json.category) await syncSkillCategoryToCloud(json.category);
         onNotify('নতুন দক্ষতা ক্যাটাগরি যোগ করা হয়েছে!');
         setNewCategoryForm({ nameBn: '', nameEn: '', skills: '' });
-        await loadOverview(true);
+        await loadOverview(false);
         onRefreshPublic();
       } else {
         onNotify(json.message || 'ক্যাটাগরি যোগ করা যায়নি।');
@@ -918,9 +1135,10 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       });
       const json = await res.json();
       if (res.ok && json.success) {
+        if (json.category) await syncSkillCategoryToCloud(json.category);
         setAddSkillDrafts((prev) => ({ ...prev, [groupId]: '' }));
         onNotify(`"${skillName}" দক্ষতা ক্যাটাগরিতে যুক্ত হয়েছে।`);
-        await loadOverview(true);
+        await loadOverview(false);
         onRefreshPublic();
       } else {
         onNotify(json.message || 'দক্ষতা যুক্ত করা যায়নি।');
@@ -1028,15 +1246,15 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         <div className="flex flex-wrap gap-2">
           <button
             onClick={() => setSection('settings')}
-            className="px-4 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-xs inline-flex items-center gap-2 whitespace-nowrap"
+            className="px-3.5 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-xs inline-flex items-center gap-2 text-left"
           >
-            <Smartphone className="w-4 h-4" /> বইয়ের অ্যাপে প্রবেশ করুন (লিংক সেট করুন)
+            <Smartphone className="w-4 h-4 shrink-0" /> <span>বইয়ের অ্যাপে প্রবেশ করুন (লিংক সেট করুন)</span>
           </button>
           <button
             onClick={onOpenReaderApp}
-            className="px-4 py-2.5 rounded-xl bg-amber-500 hover:bg-amber-600 text-slate-950 font-bold text-xs inline-flex items-center gap-2 whitespace-nowrap"
+            className="px-3.5 py-2.5 rounded-xl bg-amber-500 hover:bg-amber-600 text-slate-950 font-bold text-xs inline-flex items-center gap-2 text-left"
           >
-            <BookOpenCheck className="w-4 h-4" /> 'একাডেমিক পড়ার বাহিরে' বই যোগ করুন
+            <BookOpenCheck className="w-4 h-4 shrink-0" /> <span>'একাডেমিক পড়ার বাহিরে' বই যোগ করুন</span>
           </button>
         </div>
       </div>
@@ -1101,7 +1319,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       </div>
 
       {/* Section Nav */}
-      <div className="flex flex-wrap gap-2">
+      <div className="flex overflow-x-auto sm:flex-wrap gap-2 pb-1 -mx-1 px-1">
         {[
           { id: 'overview', label: 'ওভারভিউ' },
           { id: 'inquiries', label: `গ্রাহক তথ্য ও যোগাযোগ (${inquiriesList.length}${newInquiriesCount > 0 ? ` · ${newInquiriesCount} নতুন` : ''})` },
@@ -1123,7 +1341,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
           <button
             key={tab.id}
             onClick={() => setSection(tab.id as any)}
-            className={`px-3.5 py-2 rounded-xl text-xs font-bold transition whitespace-nowrap ${
+            className={`px-3.5 py-2 rounded-xl text-xs font-bold transition whitespace-nowrap shrink-0 ${
               section === tab.id
                 ? 'bg-sky-600 text-white'
                 : 'bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 text-slate-700 dark:text-slate-300'
@@ -1912,110 +2130,302 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         </div>
       )}
 
-      {/* IMPORTANT VIDEO CLASSES (YOUTUBE AUTO-EMBED) */}
+      {/* IMPORTANT VIDEO CLASSES (YOUTUBE AUTO-EMBED & PLAYLIST UPLOAD) */}
       {section === 'video-classes' && (
         <div className="space-y-6">
-          <form onSubmit={addVideoClass} className="rounded-3xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-6 space-y-4">
-            <h3 className="font-bold text-base flex items-center gap-2">
-              <PlayCircle className="w-5 h-5 text-rose-500" /> গুরুত্বপূর্ণ ভিডিও ক্লাস ও প্লেলিস্ট লাইভ করুন
-            </h3>
-            <p className="text-xs text-slate-500 leading-relaxed">
-              ইউটিউব প্লেলিস্ট বা ভিডিওর শেয়ার লিংক পেস্ট করলেই টাইটেল ও থাম্বনেল স্বয়ংক্রিয়ভাবে চলে আসবে এবং এটি ক্লাউডে স্থায়ীভাবে সংরক্ষিত থাকবে (পেজ রিফ্রেশ বা রিসেট করলেও হারাবে না)।
-            </p>
-            <div className="flex flex-col sm:flex-row gap-2">
-              <input
-                type="url"
-                required
-                value={newVideoClass.youtubeUrl}
-                onChange={(e) => setNewVideoClass({ ...newVideoClass, youtubeUrl: e.target.value })}
-                onBlur={() => { if (newVideoClass.youtubeUrl) handleParseYoutube(newVideoClass.youtubeUrl); }}
-                placeholder="https://www.youtube.com/watch?v=... বা https://youtu.be/..."
-                className="flex-1 px-3.5 py-2.5 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 text-sm"
-              />
-              <button
-                type="button"
-                onClick={() => handleParseYoutube()}
-                disabled={parsingYoutube}
-                className="px-4 py-2.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-white text-xs font-bold whitespace-nowrap"
-              >
-                {parsingYoutube ? 'তথ্য আনা হচ্ছে...' : 'টাইটেল ও থাম্বনেল দেখুন'}
-              </button>
-            </div>
-
-            {newVideoClass.thumbnail && (
-              <div className="flex flex-col sm:flex-row gap-4 p-4 rounded-2xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 items-center">
-                <img src={newVideoClass.thumbnail} alt="YouTube preview" className="w-44 aspect-video rounded-xl object-cover shrink-0" />
-                <div className="flex-1 space-y-2 w-full">
-                  <input
-                    type="text"
-                    value={newVideoClass.title}
-                    onChange={(e) => setNewVideoClass({ ...newVideoClass, title: e.target.value })}
-                    placeholder="ভিডিওর শিরোনাম"
-                    className="w-full px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 text-sm font-bold"
-                  />
-                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-                    <input
-                      type="text"
-                      value={newVideoClass.subject}
-                      onChange={(e) => setNewVideoClass({ ...newVideoClass, subject: e.target.value })}
-                      placeholder="বিষয় (যেমন: English Grammar)"
-                      className="px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 text-xs"
-                    />
-                    <input
-                      type="text"
-                      value={newVideoClass.instructor}
-                      onChange={(e) => setNewVideoClass({ ...newVideoClass, instructor: e.target.value })}
-                      placeholder="শিক্ষকের নাম"
-                      className="px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 text-xs"
-                    />
-                  </div>
-                </div>
-              </div>
-            )}
-
-            <button type="submit" className="px-6 py-2.5 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-xs font-bold">
-              ভিডিও ক্লাস লাইভ প্রকাশ করুন
+          {/* Upload Mode Switcher */}
+          <div className="flex flex-wrap gap-2">
+            <button
+              type="button"
+              onClick={() => setVideoUploadMode('single')}
+              className={`px-4 py-2.5 rounded-xl text-xs font-bold inline-flex items-center gap-2 transition ${
+                videoUploadMode === 'single'
+                  ? 'bg-rose-600 text-white shadow-sm'
+                  : 'bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 text-slate-700 dark:text-slate-300'
+              }`}
+            >
+              <PlayCircle className="w-4 h-4" />
+              <span>একক ভিডিও আপলোড</span>
             </button>
-          </form>
+            <button
+              type="button"
+              onClick={() => setVideoUploadMode('playlist')}
+              className={`px-4 py-2.5 rounded-xl text-xs font-bold inline-flex items-center gap-2 transition ${
+                videoUploadMode === 'playlist'
+                  ? 'bg-emerald-600 text-white shadow-sm'
+                  : 'bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 text-slate-700 dark:text-slate-300'
+              }`}
+            >
+              <ListVideo className="w-4 h-4" />
+              <span>Playlist Upload</span>
+            </button>
+          </div>
 
-          <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
-            {((data.videoClasses || []) as VideoClass[]).map((vc) => (
-              <div key={vc.id} className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 overflow-hidden flex flex-col justify-between">
-                <div>
-                  <img src={vc.thumbnail} alt={vc.title} className="w-full aspect-video object-cover" />
-                  <div className="p-4 space-y-1">
-                    <p className="text-[11px] text-rose-500 font-bold">{vc.subject}</p>
-                    <h4 className="font-bold text-sm line-clamp-2">{vc.title}</h4>
+          {videoUploadMode === 'single' ? (
+            <form onSubmit={addVideoClass} className="rounded-3xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-6 space-y-4">
+              <h3 className="font-bold text-base flex items-center gap-2">
+                <PlayCircle className="w-5 h-5 text-rose-500" /> গুরুত্বপূর্ণ ভিডিও ক্লাস লাইভ করুন
+              </h3>
+              <p className="text-xs text-slate-500 leading-relaxed">
+                ইউটিউব ভিডিওর শেয়ার লিংক পেস্ট করলেই টাইটেল ও থাম্বনেল স্বয়ংক্রিয়ভাবে চলে আসবে এবং এটি ক্লাউডে স্থায়ীভাবে সংরক্ষিত থাকবে (পেজ রিফ্রেশ বা রিসেট করলেও হারাবে না)। সম্পূর্ণ প্লেলিস্ট একসাথে যুক্ত করতে উপরের &quot;Playlist Upload&quot; ট্যাব ব্যবহার করুন।
+              </p>
+              <div className="flex flex-col sm:flex-row gap-2">
+                <input
+                  type="url"
+                  required
+                  value={newVideoClass.youtubeUrl}
+                  onChange={(e) => setNewVideoClass({ ...newVideoClass, youtubeUrl: e.target.value })}
+                  onBlur={() => { if (newVideoClass.youtubeUrl) handleParseYoutube(newVideoClass.youtubeUrl); }}
+                  placeholder="https://www.youtube.com/watch?v=... বা https://youtu.be/..."
+                  className="flex-1 px-3.5 py-2.5 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 text-sm"
+                />
+                <button
+                  type="button"
+                  onClick={() => handleParseYoutube()}
+                  disabled={parsingYoutube}
+                  className="px-4 py-2.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-white text-xs font-bold whitespace-nowrap"
+                >
+                  {parsingYoutube ? 'তথ্য আনা হচ্ছে...' : 'টাইটেল ও থাম্বনেল দেখুন'}
+                </button>
+              </div>
+
+              {newVideoClass.thumbnail && (
+                <div className="flex flex-col sm:flex-row gap-4 p-4 rounded-2xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 items-center">
+                  <img src={newVideoClass.thumbnail} alt="YouTube preview" className="w-44 aspect-video rounded-xl object-cover shrink-0" />
+                  <div className="flex-1 space-y-2 w-full">
+                    <input
+                      type="text"
+                      value={newVideoClass.title}
+                      onChange={(e) => setNewVideoClass({ ...newVideoClass, title: e.target.value })}
+                      placeholder="ভিডিওর শিরোনাম"
+                      className="w-full px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 text-sm font-bold"
+                    />
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                      <input
+                        type="text"
+                        value={newVideoClass.subject}
+                        onChange={(e) => setNewVideoClass({ ...newVideoClass, subject: e.target.value })}
+                        placeholder="বিষয় (যেমন: English Grammar)"
+                        className="px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 text-xs"
+                      />
+                      <input
+                        type="text"
+                        value={newVideoClass.instructor}
+                        onChange={(e) => setNewVideoClass({ ...newVideoClass, instructor: e.target.value })}
+                        placeholder="শিক্ষকের নাম"
+                        className="px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 text-xs"
+                      />
+                    </div>
                   </div>
                 </div>
-                <div className="px-4 pb-3 flex justify-end">
-                  <button
-                    onClick={async () => {
-                      try {
-                        const res = await fetch(`/api/admin/video-classes/${vc.id}`, {
-                          method: 'DELETE',
-                          headers: { Authorization: `Bearer ${authToken}` },
-                        });
-                        if (res.ok) {
-                          await deleteCloudItem('video_classes', vc.id);
-                          onNotify('ভিডিও ক্লাস মুছে ফেলা হয়েছে।');
-                          await loadOverview(true);
-                          onRefreshPublic();
-                        } else {
-                          onNotify('ভিডিও ক্লাস মুছা যায়নি।');
-                        }
-                      } catch {
-                        onNotify('সার্ভার ত্রুটি হয়েছে।');
-                      }
-                    }}
-                    className="text-xs text-rose-500 font-bold inline-flex items-center gap-1"
-                  >
-                    <Trash2 className="w-3.5 h-3.5" /> মুছুন
-                  </button>
+              )}
+
+              <button type="submit" className="px-6 py-2.5 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-xs font-bold">
+                ভিডিও ক্লাস লাইভ প্রকাশ করুন
+              </button>
+            </form>
+          ) : (
+            <PlaylistUploadPanel
+              authToken={authToken}
+              targetSection="video-classes"
+              savedPlaylists={data.youtubePlaylists || []}
+              defaultInstructor={currentUser.name}
+              onPublished={async () => {
+                await loadOverview(false);
+                onRefreshPublic();
+              }}
+              onNotify={onNotify}
+            />
+          )}
+
+          {/* Saved Playlists & All Videos Always Visible in Admin Panel */}
+          {(() => {
+            const allVc = ((data.videoClasses || []) as VideoClass[]).slice();
+            const playlistMap = new Map<string, { playlistId: string; title: string; thumbnail: string; videos: VideoClass[] }>();
+            for (const vc of allVc) {
+              if (vc.playlistId) {
+                const existing = playlistMap.get(vc.playlistId);
+                if (existing) {
+                  existing.videos.push(vc);
+                } else {
+                  const savedMeta = ((data.youtubePlaylists || []) as YoutubePlaylistRecord[]).find(
+                    (p) => p.playlistId === vc.playlistId && p.targetSection === 'video-classes'
+                  );
+                  playlistMap.set(vc.playlistId, {
+                    playlistId: vc.playlistId,
+                    title: vc.playlistTitle || savedMeta?.title || 'YouTube Playlist',
+                    thumbnail: savedMeta?.thumbnail || vc.thumbnail || `https://img.youtube.com/vi/${vc.videoId}/hqdefault.jpg`,
+                    videos: [vc],
+                  });
+                }
+              }
+            }
+            const derivedPlaylists = Array.from(playlistMap.values()).map((pl) => ({
+              ...pl,
+              videos: pl.videos.sort((a, b) => (Number(a.playlistOrder) || 9999) - (Number(b.playlistOrder) || 9999)),
+            }));
+            const filteredList =
+              adminVideoPlaylistFilter === 'all'
+                ? allVc
+                : adminVideoPlaylistFilter === 'single'
+                ? allVc.filter((v) => !v.playlistId)
+                : allVc
+                    .filter((v) => v.playlistId === adminVideoPlaylistFilter)
+                    .sort((a, b) => (Number(a.playlistOrder) || 9999) - (Number(b.playlistOrder) || 9999));
+
+            return (
+              <div className="space-y-5">
+                {derivedPlaylists.length > 0 && (
+                  <div className="rounded-3xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-5 space-y-3">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <h4 className="font-extrabold text-sm flex items-center gap-2">
+                        <ListVideo className="w-4 h-4 text-emerald-500" />
+                        <span>সংরক্ষিত প্লেলিস্টসমূহ ({derivedPlaylists.length})</span>
+                      </h4>
+                      <div className="flex flex-wrap gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() => setAdminVideoPlaylistFilter('all')}
+                          className={`px-3 py-1.5 rounded-xl text-[11px] font-bold transition ${
+                            adminVideoPlaylistFilter === 'all'
+                              ? 'bg-rose-600 text-white'
+                              : 'border border-slate-200 dark:border-slate-800 text-slate-600 dark:text-slate-300'
+                          }`}
+                        >
+                          সবগুলো ({allVc.length})
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setAdminVideoPlaylistFilter('single')}
+                          className={`px-3 py-1.5 rounded-xl text-[11px] font-bold transition ${
+                            adminVideoPlaylistFilter === 'single'
+                              ? 'bg-rose-600 text-white'
+                              : 'border border-slate-200 dark:border-slate-800 text-slate-600 dark:text-slate-300'
+                          }`}
+                        >
+                          একক ভিডিও ({allVc.filter((v) => !v.playlistId).length})
+                        </button>
+                      </div>
+                    </div>
+                    <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3">
+                      {derivedPlaylists.map((pl) => (
+                        <div
+                          key={pl.playlistId}
+                          className={`p-3 rounded-2xl border flex items-center justify-between gap-3 transition ${
+                            adminVideoPlaylistFilter === pl.playlistId
+                              ? 'border-emerald-500 bg-emerald-500/5'
+                              : 'border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950'
+                          }`}
+                        >
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setAdminVideoPlaylistFilter(
+                                adminVideoPlaylistFilter === pl.playlistId ? 'all' : pl.playlistId
+                              )
+                            }
+                            className="flex items-center gap-3 min-w-0 flex-1 text-left"
+                          >
+                            <img
+                              src={pl.thumbnail}
+                              alt={pl.title}
+                              className="w-20 aspect-video rounded-xl object-cover shrink-0 bg-slate-900"
+                            />
+                            <div className="min-w-0">
+                              <p className="font-bold text-xs line-clamp-2">{pl.title}</p>
+                              <p className="text-[11px] text-emerald-600 dark:text-emerald-400 font-bold mt-0.5">
+                                {pl.videos.length}টি ভিডিও
+                              </p>
+                            </div>
+                          </button>
+                          {pl.videos[0] && (
+                            <button
+                              type="button"
+                              onClick={() => setPreviewAdminVideoClass(pl.videos[0])}
+                              className="px-3 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-[11px] font-bold inline-flex items-center gap-1 shrink-0"
+                            >
+                              <PlayCircle className="w-3.5 h-3.5" /> দেখুন
+                            </button>
+                          )}
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                )}
+
+                <div className="space-y-3">
+                  <h4 className="font-extrabold text-sm flex items-center gap-2">
+                    <PlayCircle className="w-4 h-4 text-rose-500" />
+                    <span>সংরক্ষিত ভিডিও ক্লাসসমূহ ({filteredList.length})</span>
+                  </h4>
+                  {filteredList.length === 0 ? (
+                    <div className="rounded-2xl border border-dashed border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-8 text-center text-xs text-slate-500">
+                      এই তালিকায় এখনো কোনো ভিডিও ক্লাস সংরক্ষিত নেই।
+                    </div>
+                  ) : (
+                    <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
+                      {filteredList.map((vc) => (
+                        <div key={vc.id} className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 overflow-hidden flex flex-col justify-between">
+                          <div>
+                            <div
+                              onClick={() => setPreviewAdminVideoClass(vc)}
+                              className="relative cursor-pointer group"
+                            >
+                              <img src={vc.thumbnail || `https://img.youtube.com/vi/${vc.videoId}/hqdefault.jpg`} alt={vc.title} className="w-full aspect-video object-cover" />
+                              <div className="absolute inset-0 bg-slate-950/30 opacity-0 group-hover:opacity-100 transition flex items-center justify-center">
+                                <div className="w-11 h-11 rounded-full bg-rose-600 text-white flex items-center justify-center shadow-lg">
+                                  <PlayCircle className="w-6 h-6" />
+                                </div>
+                              </div>
+                              {vc.duration && (
+                                <span className="absolute bottom-2 right-2 px-1.5 py-0.5 rounded bg-slate-950/85 text-white text-[10px] font-bold">
+                                  {vc.duration}
+                                </span>
+                              )}
+                              {vc.playlistOrder && (
+                                <span className="absolute top-2 left-2 px-2 py-0.5 rounded bg-emerald-600/90 text-white text-[10px] font-bold">
+                                  #{vc.playlistOrder}
+                                </span>
+                              )}
+                            </div>
+                            <div className="p-4 space-y-1">
+                              <p className="text-[11px] text-rose-500 font-bold">
+                                {vc.playlistTitle ? `${vc.playlistTitle} · ` : ''}{vc.subject}
+                              </p>
+                              <h4 className="font-bold text-sm line-clamp-2">{vc.title}</h4>
+                            </div>
+                          </div>
+                          <div className="px-4 pb-3 flex items-center justify-between gap-2">
+                            <button
+                              type="button"
+                              onClick={() => setPreviewAdminVideoClass(vc)}
+                              className="text-xs bg-rose-600 hover:bg-rose-700 text-white px-3 py-1.5 rounded-lg font-bold inline-flex items-center gap-1"
+                            >
+                              <PlayCircle className="w-3.5 h-3.5" /> ভিডিও দেখুন
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setPendingDeleteTarget({
+                                  type: 'videoClass',
+                                  id: vc.id,
+                                  title: vc.title,
+                                  itemTypeLabel: 'ভিডিও ক্লাস',
+                                })
+                              }
+                              className="text-xs text-rose-500 hover:bg-rose-500/10 px-2.5 py-1.5 rounded-lg font-bold inline-flex items-center gap-1"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" /> মুছুন
+                            </button>
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  )}
                 </div>
               </div>
-            ))}
-          </div>
+            );
+          })()}
         </div>
       )}
 
@@ -2064,6 +2474,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                   onClick={async () => {
                     const res = await fetch(`/api/admin/cloth-products/${prod.id}`, { method: 'DELETE', headers: { Authorization: `Bearer ${authToken}` } });
                     if (res.ok) {
+                      await purgeDeletedItemFromVaults('clothProducts', prod.id);
                       await deleteCloudItem('cloth_products', prod.id);
                       onNotify('পোশাকটি স্টোর থেকে মুছে ফেলা হয়েছে।');
                       await loadOverview(true);
@@ -2105,6 +2516,17 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                 onChange={async (e) => {
                   const f = e.target.files?.[0];
                   if (!f) return;
+                  if (isFirebaseBootstrappedAdmin() && f.size <= 50 * 1024 * 1024) {
+                    try {
+                      onNotify('PDF Cloud Storage-এ আপলোড হচ্ছে...');
+                      const url = await uploadFileToCloudStorage(f, 'academic-books');
+                      setNewBook((prev) => ({ ...prev, pdfData: url }));
+                      onNotify('PDF সফলভাবে Cloud Storage-এ সংযুক্ত হয়েছে!');
+                      return;
+                    } catch (err) {
+                      console.warn('Cloud Storage PDF upload fallback:', err);
+                    }
+                  }
                   const v = validatePdfFileSize(f);
                   if (!v.ok) {
                     onNotify(v.error || 'PDF সাইজ অনেক বড়।');
@@ -2160,12 +2582,69 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                     <button onClick={() => approveBook(b.id, 'Published')} className="px-3 py-1.5 rounded-lg bg-emerald-600 text-white text-xs font-bold">অনুমোদন</button>
                   )}
                   <button onClick={() => approveBook(b.id, 'Rejected')} className="px-3 py-1.5 rounded-lg border border-amber-500/40 text-amber-600 text-xs font-bold">স্থগিত</button>
-                  <button onClick={() => deleteAcademicBook(b.id)} className="p-2 text-rose-500 hover:bg-rose-500/10 rounded-lg" aria-label="বই মুছুন">
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setPendingDeleteTarget({
+                        type: 'academicBook',
+                        id: b.id,
+                        title: b.title,
+                        itemTypeLabel: 'একাডেমিক বই',
+                      })
+                    }
+                    className="p-2 text-rose-500 hover:bg-rose-500/10 rounded-lg"
+                    aria-label="বই মুছুন"
+                  >
                     <Trash2 className="w-4 h-4" />
                   </button>
                 </div>
               </div>
             ))}
+          </div>
+
+          {/* Reader App Books (একাডেমিক পড়ার বাহিরে) List for Direct Admin Management */}
+          <div className="rounded-3xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-6 space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div>
+                <h3 className="font-bold text-base">একাডেমিক পড়ার বাহিরে — বইয়ের অ্যাপের তালিকা ({(data.readerBooks || []).length})</h3>
+                <p className="text-xs text-slate-500">এখান থেকে অথবা বইয়ের অ্যাপ থেকে যেকোনো বই স্থায়ীভাবে ডিলিট করতে পারবেন।</p>
+              </div>
+              <button
+                type="button"
+                onClick={onOpenReaderApp}
+                className="px-3.5 py-2 rounded-xl bg-amber-500 hover:bg-amber-600 text-slate-950 font-bold text-xs inline-flex items-center gap-1.5"
+              >
+                <BookOpenCheck className="w-4 h-4" /> বইয়ের অ্যাপে যোগ করুন
+              </button>
+            </div>
+            {(data.readerBooks || []).length === 0 ? (
+              <p className="text-xs text-slate-500">কোনো বই পাওয়া যায়নি।</p>
+            ) : (
+              <div className="space-y-2.5">
+                {((data.readerBooks || []) as ReaderBook[]).map((rb) => (
+                  <div key={rb.id} className="p-3.5 rounded-2xl border border-slate-200 dark:border-slate-800 flex flex-wrap justify-between items-center gap-3">
+                    <div>
+                      <h4 className="font-bold text-sm">{rb.title}</h4>
+                      <p className="text-xs text-slate-500">{rb.type} · {rb.category} · {rb.author}</p>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setPendingDeleteTarget({
+                          type: 'readerBook',
+                          id: rb.id,
+                          title: rb.title,
+                          itemTypeLabel: 'বই (একাডেমিক পড়ার বাহিরে)',
+                        })
+                      }
+                      className="px-3 py-1.5 rounded-xl text-rose-500 hover:bg-rose-500/10 text-xs font-bold inline-flex items-center gap-1"
+                    >
+                      <Trash2 className="w-4 h-4" /> স্থায়ীভাবে মুছুন
+                    </button>
+                  </div>
+                ))}
+              </div>
+            )}
           </div>
         </div>
       )}
@@ -2187,6 +2666,17 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                 onChange={async (e) => {
                   const f = e.target.files?.[0];
                   if (!f) return;
+                  if (isFirebaseBootstrappedAdmin() && f.size <= 50 * 1024 * 1024) {
+                    try {
+                      onNotify('ফাইল Cloud Storage-এ আপলোড হচ্ছে...');
+                      const url = await uploadFileToCloudStorage(f, 'resources');
+                      setNewResource((prev) => ({ ...prev, fileData: url }));
+                      onNotify('ফাইল সফলভাবে Cloud Storage-এ সংযুক্ত হয়েছে!');
+                      return;
+                    } catch (err) {
+                      console.warn('Cloud Storage resource upload fallback:', err);
+                    }
+                  }
                   const v = validatePdfFileSize(f);
                   if (!v.ok) {
                     onNotify(v.error || 'ফাইলের সাইজ অনেক বড়।');
@@ -2258,6 +2748,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                             headers: { Authorization: `Bearer ${authToken}` },
                           });
                           if (res.ok) {
+                            await purgeDeletedItemFromVaults('offlineBranches', b.id);
                             await deleteCloudItem('offline_branches', b.id);
                             onNotify('অফলাইন ব্রাঞ্চ মুছে ফেলা হয়েছে।');
                             await loadOverview(true);
@@ -2292,6 +2783,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                             headers: { Authorization: `Bearer ${authToken}` },
                           });
                           if (res.ok) {
+                            await purgeDeletedItemFromVaults('offlineBatches', batch.id);
                             await deleteCloudItem('offline_batches', batch.id);
                             onNotify('অফলাইন ব্যাচ মুছে ফেলা হয়েছে।');
                             await loadOverview(true);
@@ -2645,9 +3137,11 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
           seriesList={data.entertainmentSeries || []}
           episodes={data.entertainmentEpisodes || []}
           featuredContent={data.entertainmentFeaturedContent || DEFAULT_ENTERTAINMENT_FEATURED}
-          onRefresh={() => {
-            loadOverview(true);
-            onRefreshPublic();
+          savedPlaylists={data.youtubePlaylists || []}
+          academySettings={settingsForm}
+          onRefresh={async () => {
+            await loadOverview(false);
+            await onRefreshPublic();
           }}
           onNotify={onNotify}
         />
@@ -2659,9 +3153,107 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         authToken={authToken}
         initialType={articleInitialType}
         onClose={() => setArticleModalOpen(false)}
-        onSuccess={() => { loadOverview(true); onRefreshPublic(); }}
+        onSuccess={() => { loadOverview(false); onRefreshPublic(); }}
         onNotify={onNotify}
       />
+
+      <ConfirmDeleteModal
+        open={Boolean(pendingDeleteTarget)}
+        title={pendingDeleteTarget?.title || ''}
+        itemTypeLabel={pendingDeleteTarget?.itemTypeLabel || ''}
+        extraWarning={pendingDeleteTarget?.extraWarning}
+        deleting={isDeletingTarget}
+        onCancel={() => !isDeletingTarget && setPendingDeleteTarget(null)}
+        onConfirm={executeConfirmedDelete}
+      />
+
+      {/* Admin Internal Video Class Player Modal */}
+      {previewAdminVideoClass && (() => {
+        const allVc = (data.videoClasses || []) as VideoClass[];
+        const queue = previewAdminVideoClass.playlistId
+          ? allVc
+              .filter((v) => v.playlistId === previewAdminVideoClass.playlistId)
+              .sort((a, b) => (Number(a.playlistOrder) || 9999) - (Number(b.playlistOrder) || 9999))
+          : allVc;
+        const curIdx = queue.findIndex((v) => v.id === previewAdminVideoClass.id);
+        const prevVc = curIdx > 0 ? queue[curIdx - 1] : null;
+        const nextVc = curIdx >= 0 && curIdx < queue.length - 1 ? queue[curIdx + 1] : null;
+        const showSidebar = queue.length > 1;
+
+        return (
+          <div className="fixed inset-0 z-50 bg-slate-950/90 backdrop-blur-sm flex items-center justify-center p-3 sm:p-4 overflow-y-auto">
+            <div className={`w-full ${showSidebar ? 'max-w-6xl' : 'max-w-4xl'} rounded-3xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 overflow-hidden shadow-2xl my-auto`}>
+              <div className="px-5 py-3.5 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between gap-3">
+                <div className="min-w-0">
+                  <p className="text-[11px] font-bold text-rose-500 truncate">
+                    {previewAdminVideoClass.playlistTitle ? `${previewAdminVideoClass.playlistTitle} · ` : ''}
+                    {previewAdminVideoClass.playlistOrder ? `#${previewAdminVideoClass.playlistOrder} · ` : ''}
+                    {previewAdminVideoClass.subject}
+                  </p>
+                  <h3 className="text-sm sm:text-base font-extrabold truncate">{previewAdminVideoClass.title}</h3>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setPreviewAdminVideoClass(null)}
+                  className="p-2 rounded-xl border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 shrink-0"
+                  aria-label="বন্ধ করুন"
+                >
+                  <X className="w-5 h-5" />
+                </button>
+              </div>
+              <div className={`grid grid-cols-1 ${showSidebar ? 'lg:grid-cols-12' : ''}`}>
+                <div className={showSidebar ? 'lg:col-span-8 flex flex-col' : 'flex flex-col'}>
+                  <YouTubeInternalPlayer
+                    key={previewAdminVideoClass.videoId}
+                    videoId={previewAdminVideoClass.videoId}
+                    title={previewAdminVideoClass.title}
+                    autoplay
+                    hasPrev={Boolean(prevVc)}
+                    hasNext={Boolean(nextVc)}
+                    onPrev={() => prevVc && setPreviewAdminVideoClass(prevVc)}
+                    onNext={() => nextVc && setPreviewAdminVideoClass(nextVc)}
+                    onEnded={() => { if (nextVc) setPreviewAdminVideoClass(nextVc); }}
+                  />
+                </div>
+                {showSidebar && (
+                  <div className="lg:col-span-4 border-t lg:border-t-0 lg:border-l border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950/70 flex flex-col">
+                    <div className="px-4 py-3 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between text-xs font-extrabold">
+                      <span className="truncate">{previewAdminVideoClass.playlistTitle || 'ক্লাস তালিকা'}</span>
+                      <span className="tabular-nums text-slate-500">{curIdx + 1}/{queue.length}</span>
+                    </div>
+                    <div className="p-2.5 space-y-2 max-h-[300px] lg:max-h-[460px] overflow-y-auto">
+                      {queue.map((item, idx) => (
+                        <button
+                          key={item.id}
+                          type="button"
+                          onClick={() => setPreviewAdminVideoClass(item)}
+                          className={`w-full p-2 rounded-xl border text-left flex items-center gap-2.5 transition ${
+                            item.id === previewAdminVideoClass.id
+                              ? 'border-rose-500 bg-rose-500/10'
+                              : 'border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 hover:border-rose-500/50'
+                          }`}
+                        >
+                          <span className="w-6 text-center text-[11px] font-extrabold tabular-nums text-slate-400">
+                            {item.playlistOrder || idx + 1}
+                          </span>
+                          <img
+                            src={item.thumbnail || `https://img.youtube.com/vi/${item.videoId}/hqdefault.jpg`}
+                            alt={item.title}
+                            className="w-20 aspect-video rounded-lg object-cover shrink-0 bg-slate-900"
+                          />
+                          <div className="min-w-0 flex-1">
+                            <p className="text-xs font-bold line-clamp-2">{item.title}</p>
+                          </div>
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                )}
+              </div>
+            </div>
+          </div>
+        );
+      })()}
     </div>
   );
 };

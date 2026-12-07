@@ -1,0 +1,11 @@
+{
+  "buildCommand": "npm run build",
+  "outputDirectory": "dist",
+  "rewrites": [
+    { "source": "/api/(.*)", "destination": "/api/index" },
+    {
+      "source": "/((?!api/|assets/|pwa-|icon|apple-touch-icon|manifest|sw|workbox).*)",
+      "destination": "/index.html"
+    }
+  ]
+}

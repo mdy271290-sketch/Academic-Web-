@@ -6,6 +6,8 @@ import {
 import { ReaderBook, User } from '../types';
 import { generateBookCoverDataUrl, isSafeUrl, compressImageFileToDataUrl } from '../utils/coverGenerator';
 import { deleteCloudItem, syncSingleReaderBookToCloud } from '../utils/cloudSync';
+import { purgeDeletedItemFromVaults } from '../utils/localVault';
+import { ConfirmDeleteModal } from './ConfirmDeleteModal';
 
 interface ReaderAppViewProps {
   books: ReaderBook[];
@@ -58,6 +60,8 @@ export const ReaderAppView: React.FC<ReaderAppViewProps> = ({
     externalUrl: '',
   });
   const [saving, setSaving] = useState(false);
+  const [confirmDeleteBook, setConfirmDeleteBook] = useState<ReaderBook | null>(null);
+  const [deletingBook, setDeletingBook] = useState(false);
 
   const handleCoverUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
@@ -128,7 +132,7 @@ export const ReaderAppView: React.FC<ReaderAppViewProps> = ({
         externalUrl: '',
       });
       setShowAdminForm(false);
-      onRefresh();
+      await onRefresh();
     } catch {
       onNotify('নেটওয়ার্ক ত্রুটি হয়েছে।');
     } finally {
@@ -138,21 +142,27 @@ export const ReaderAppView: React.FC<ReaderAppViewProps> = ({
 
   const handleDeleteBook = async (id: string) => {
     if (!isAdmin) return;
+    setDeletingBook(true);
     try {
       const res = await fetch(`/api/admin/reader-books/${id}`, {
         method: 'DELETE',
         headers: { Authorization: `Bearer ${authToken}` },
       });
-      if (res.ok) {
+      const json = await res.json();
+      if (res.ok && json.success) {
+        await purgeDeletedItemFromVaults('readerBooks', id);
         await deleteCloudItem('reader_books', id);
-        onNotify('বইটি স্থায়ীভাবে তালিকা থেকে সরানো হয়েছে।');
+        onNotify(json.message || 'বইটি স্থায়ীভাবে তালিকা থেকে সরানো হয়েছে।');
+        setConfirmDeleteBook(null);
         setActiveBook(null);
         onRefresh();
       } else {
-        onNotify('বইটি মুছা যায়নি।');
+        onNotify(json.message || 'বইটি মুছা যায়নি।');
       }
     } catch {
       onNotify('সার্ভার ত্রুটি হয়েছে।');
+    } finally {
+      setDeletingBook(false);
     }
   };
 
@@ -177,7 +187,7 @@ export const ReaderAppView: React.FC<ReaderAppViewProps> = ({
       setActiveBook(data.book);
       await syncSingleReaderBookToCloud(data.book);
       onNotify('বইয়ের লিংক স্থায়ীভাবে আপডেট হয়েছে!');
-      onRefresh();
+      await onRefresh();
     } catch {
       onNotify('নেটওয়ার্ক ত্রুটি হয়েছে।');
     } finally {
@@ -201,37 +211,43 @@ export const ReaderAppView: React.FC<ReaderAppViewProps> = ({
     <div className="min-h-screen bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100 pb-24">
       {/* Dedicated E-Book App Top Bar */}
       <div className="sticky top-0 z-40 bg-white/95 dark:bg-slate-900/95 backdrop-blur-md border-b border-slate-200 dark:border-slate-800">
-        <div className="max-w-7xl mx-auto px-4 sm:px-6 h-16 flex items-center justify-between gap-4">
-          <div className="flex items-center gap-3">
+        <div className="max-w-7xl mx-auto px-3 sm:px-6 h-14 sm:h-16 flex items-center justify-between gap-2 sm:gap-4">
+          <div className="flex items-center gap-2 sm:gap-3 min-w-0 flex-1">
             <button
               onClick={onExitReaderApp}
-              className="min-h-[40px] px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 text-xs font-bold flex items-center gap-1.5 whitespace-nowrap"
+              className="min-h-[36px] sm:min-h-[40px] px-2.5 sm:px-3 py-1.5 sm:py-2 rounded-xl border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 text-xs font-bold flex items-center gap-1.5 whitespace-nowrap shrink-0"
             >
-              <ArrowLeft className="w-4 h-4" /> কোচিং হোমে ফিরুন
+              <ArrowLeft className="w-4 h-4 shrink-0" />
+              <span className="hidden sm:inline">কোচিং হোমে ফিরুন</span>
+              <span className="sm:hidden">হোম</span>
             </button>
-            <div className="flex items-center gap-2">
-              <BookOpenCheck className="w-5 h-5 text-emerald-500 shrink-0" />
-              <span className="font-bold text-sm sm:text-base truncate">একাডেমিক পড়ার বাহিরে</span>
+            <div className="flex items-center gap-1.5 sm:gap-2 min-w-0">
+              <BookOpenCheck className="w-4 h-4 sm:w-5 sm:h-5 text-emerald-500 shrink-0" />
+              <span className="font-bold text-xs sm:text-base truncate">একাডেমিক পড়ার বাহিরে</span>
             </div>
           </div>
 
-          <div className="flex items-center gap-2">
+          <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
             {bookAppUrl && isSafeUrl(bookAppUrl) && (
               <a
                 href={bookAppUrl}
                 target="_blank"
                 rel="noopener noreferrer"
-                className="px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-xs flex items-center gap-1.5 whitespace-nowrap"
+                className="px-2.5 sm:px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-[11px] sm:text-xs flex items-center gap-1.5 whitespace-nowrap"
               >
-                <Smartphone className="w-4 h-4" /> বইয়ের অ্যাপে প্রবেশ করুন
+                <Smartphone className="w-3.5 h-3.5 sm:w-4 sm:h-4 shrink-0" />
+                <span className="hidden sm:inline">বইয়ের অ্যাপে প্রবেশ করুন</span>
+                <span className="sm:hidden">অ্যাপ</span>
               </a>
             )}
             {isAdmin && (
               <button
                 onClick={() => setShowAdminForm(!showAdminForm)}
-                className="px-4 py-2 rounded-xl bg-amber-500 hover:bg-amber-600 text-slate-950 font-bold text-xs flex items-center gap-1.5 whitespace-nowrap"
+                className="px-2.5 sm:px-4 py-2 rounded-xl bg-amber-500 hover:bg-amber-600 text-slate-950 font-bold text-[11px] sm:text-xs flex items-center gap-1 whitespace-nowrap"
               >
-                <Plus className="w-4 h-4" /> নতুন বই যুক্ত করুন
+                <Plus className="w-3.5 h-3.5 sm:w-4 sm:h-4 shrink-0" />
+                <span className="hidden sm:inline">নতুন বই যুক্ত করুন</span>
+                <span className="sm:hidden">নতুন বই</span>
               </button>
             )}
           </div>
@@ -663,7 +679,8 @@ export const ReaderAppView: React.FC<ReaderAppViewProps> = ({
                 <div className="flex items-center gap-2">
                   {isAdmin && (
                     <button
-                      onClick={() => handleDeleteBook(activeBook.id)}
+                      type="button"
+                      onClick={() => setConfirmDeleteBook(activeBook)}
                       className="px-4 py-3 rounded-xl border border-rose-500/40 text-rose-500 hover:bg-rose-500/10 text-xs font-bold inline-flex items-center gap-1.5"
                     >
                       <Trash2 className="w-4 h-4" /> মুছুন
@@ -703,6 +720,15 @@ export const ReaderAppView: React.FC<ReaderAppViewProps> = ({
           </div>
         </div>
       )}
+
+      <ConfirmDeleteModal
+        open={Boolean(confirmDeleteBook)}
+        title={confirmDeleteBook?.title || ''}
+        itemTypeLabel="বই"
+        deleting={deletingBook}
+        onCancel={() => !deletingBook && setConfirmDeleteBook(null)}
+        onConfirm={() => confirmDeleteBook && handleDeleteBook(confirmDeleteBook.id)}
+      />
     </div>
   );
 };

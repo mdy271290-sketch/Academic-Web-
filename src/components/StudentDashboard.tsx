@@ -5,12 +5,12 @@ import {
   Briefcase, Edit3, Archive, RotateCcw, ExternalLink
 } from 'lucide-react';
 import {
-  User, Course, AcademicBook, OfflineBatch, Payment, AcademySettings, Post,
+  User, Course, AcademicBook, OfflineBatch, Payment, AcademySettings, Post, VideoClass, YoutubePlaylistRecord,
   SkillCategoryGroup, SkillSubmission, CustomSkillRequest,
   EntertainmentVideo, EntertainmentSeries, EntertainmentEpisode,
   EntertainmentWatchHistory, EntertainmentBookmark
 } from '../types';
-import { Film, Play, Bookmark, Clock } from 'lucide-react';
+import { Film, Play, Bookmark, Clock, PlayCircle, ListVideo, Search } from 'lucide-react';
 import { DEFAULT_SKILL_CATEGORIES } from '../data/skillCategories';
 import { isSafeUrl, readFileAsDataUrl } from '../utils/coverGenerator';
 import { CharacterAvatarModal } from './CharacterAvatarModal';
@@ -25,6 +25,8 @@ interface StudentDashboardProps {
   academicBooks: AcademicBook[];
   offlineBatches: OfflineBatch[];
   posts?: Post[];
+  videoClasses?: VideoClass[];
+  youtubePlaylists?: YoutubePlaylistRecord[];
   skillCategories?: SkillCategoryGroup[];
   entertainmentVideos?: EntertainmentVideo[];
   entertainmentSeries?: EntertainmentSeries[];
@@ -34,6 +36,9 @@ interface StudentDashboardProps {
   onRefreshPublic: () => void;
   onOpenPortfolio?: (userId: string) => void;
   onSelectSkillWork?: (work: SkillSubmission) => void;
+  onOpenVideoClass?: (vc: VideoClass) => void;
+  onOpenVideoClassesView?: () => void;
+  onOpenEntertainmentView?: () => void;
   onOpenEntertainmentItem?: (itemType: 'video' | 'series' | 'episode', itemId: string, seriesId?: string) => void;
   onNotify: (msg: string) => void;
 }
@@ -45,6 +50,8 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
   academicBooks,
   offlineBatches,
   posts = [],
+  videoClasses = [],
+  youtubePlaylists = [],
   skillCategories = [],
   entertainmentVideos = [],
   entertainmentSeries = [],
@@ -53,10 +60,13 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
   onRefreshPublic,
   onOpenPortfolio,
   onSelectSkillWork,
+  onOpenVideoClass,
+  onOpenVideoClassesView,
+  onOpenEntertainmentView,
   onOpenEntertainmentItem,
   onNotify,
 }) => {
-  const [subTab, setSubTab] = useState<'profile' | 'skills' | 'entertainment' | 'courses' | 'books' | 'offline' | 'results' | 'articles' | 'payments' | 'teacher'>('profile');
+  const [subTab, setSubTab] = useState<'profile' | 'skills' | 'video-classes' | 'entertainment' | 'courses' | 'books' | 'offline' | 'results' | 'articles' | 'payments' | 'teacher'>('profile');
   const [form, setForm] = useState<User>(user);
   const [bestSubjectsText, setBestSubjectsText] = useState((user.bestSubjects || []).join(', '));
   const [skillsText, setSkillsText] = useState((user.skills || []).join(', '));
@@ -71,6 +81,8 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
   const [myWatchHistory, setMyWatchHistory] = useState<EntertainmentWatchHistory[]>([]);
   const [myBookmarks, setMyBookmarks] = useState<EntertainmentBookmark[]>([]);
   const [skillFilter, setSkillFilter] = useState<string>('all');
+  const [studentVideoSearch, setStudentVideoSearch] = useState('');
+  const [studentVideoPlaylistFilter, setStudentVideoPlaylistFilter] = useState<string>('all');
   const [skillModalOpen, setSkillModalOpen] = useState(false);
   const [editingSkillWork, setEditingSkillWork] = useState<SkillSubmission | null>(null);
   const [confirmDeleteWorkId, setConfirmDeleteWorkId] = useState<string | null>(null);
@@ -396,16 +408,16 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
               <UserIcon className="w-10 h-10 text-slate-400" />
             )}
           </div>
-          <div className="space-y-1.5 text-center sm:text-left flex-1 sm:pt-8">
-            <h2 className="text-2xl font-extrabold text-slate-900 dark:text-white">{user.name}</h2>
+          <div className="space-y-1.5 text-center sm:text-left flex-1 min-w-0 w-full sm:pt-8">
+            <h2 className="text-xl sm:text-2xl font-extrabold text-slate-900 dark:text-white break-words">{user.name}</h2>
             <p className="text-xs text-slate-500 dark:text-slate-400">
               {user.role === 'Teacher' ? 'অনুমোদিত শিক্ষক' : 'শিক্ষার্থী'} · {user.classLevel} · {user.department}
             </p>
-            <p className="text-xs text-sky-600 dark:text-sky-400 font-semibold">
+            <p className="text-xs text-sky-600 dark:text-sky-400 font-semibold break-all">
               {user.institution || 'শিক্ষাপ্রতিষ্ঠান যুক্ত করুন'} {user.email ? `· ${user.email}` : ''}
             </p>
           </div>
-          <div className="sm:pt-8">
+          <div className="sm:pt-8 shrink-0">
             <button
               type="button"
               onClick={() => {
@@ -422,11 +434,12 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
       </div>
 
       {/* Sub Navigation Tabs */}
-      <div className="flex flex-wrap gap-2">
+      <div className="flex overflow-x-auto sm:flex-wrap gap-2 pb-1 no-scrollbar -mx-1 px-1">
         {[
           { id: 'profile', label: 'আমার প্রোফাইল ও তথ্য', icon: UserIcon },
           { id: 'skills', label: `আমার দক্ষতা ও কাজ (${mySkillWorks.length})`, icon: Briefcase },
-          { id: 'entertainment', label: `জ্ঞান ও বিনোদন (${myWatchHistory.length + myBookmarks.length})`, icon: Film },
+          { id: 'video-classes', label: `ভিডিও ক্লাস (${videoClasses.length})`, icon: PlayCircle },
+          { id: 'entertainment', label: `জ্ঞান ও বিনোদন (${entertainmentVideos.length + entertainmentSeries.length})`, icon: Film },
           { id: 'courses', label: `আমার কোর্স (${myEnrolledCourses.length})`, icon: Video },
           { id: 'books', label: `আমার বই (${myPurchasedBooks.length})`, icon: BookOpen },
           { id: 'offline', label: `অফলাইন ব্যাচ (${myBatches.length})`, icon: Building },
@@ -438,13 +451,13 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
           <button
             key={item.id}
             onClick={() => setSubTab(item.id as any)}
-            className={`px-4 py-2.5 rounded-xl text-xs font-bold flex items-center gap-2 transition whitespace-nowrap ${
+            className={`px-3.5 sm:px-4 py-2.5 rounded-xl text-xs font-bold flex items-center gap-2 transition whitespace-nowrap shrink-0 ${
               subTab === item.id
                 ? 'bg-sky-600 text-white shadow-sm'
                 : 'bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 text-slate-700 dark:text-slate-300'
             }`}
           >
-            <item.icon className="w-4 h-4" />
+            <item.icon className="w-4 h-4 shrink-0" />
             <span>{item.label}</span>
           </button>
         ))}
@@ -1018,10 +1031,251 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
         );
       })()}
 
-      {/* KNOWLEDGE & ENTERTAINMENT HISTORY, SAVED & WATCH LATER */}
+      {/* IMPORTANT VIDEO CLASSES & PLAYLISTS FOR STUDENT */}
+      {subTab === 'video-classes' && (() => {
+        const plMap = new Map<string, { id: string; title: string; thumbnail: string; videos: VideoClass[] }>();
+        videoClasses.forEach((vc) => {
+          if (!vc.playlistId) return;
+          const existing = plMap.get(vc.playlistId);
+          if (existing) {
+            existing.videos.push(vc);
+          } else {
+            plMap.set(vc.playlistId, {
+              id: vc.playlistId,
+              title: vc.playlistTitle || 'YouTube প্লেলিস্ট',
+              thumbnail: vc.thumbnail || `https://img.youtube.com/vi/${vc.videoId}/hqdefault.jpg`,
+              videos: [vc],
+            });
+          }
+        });
+        youtubePlaylists
+          .filter((p) => p.targetSection === 'video-classes')
+          .forEach((p) => {
+            const existing = plMap.get(p.playlistId);
+            if (existing) {
+              if (p.title) existing.title = p.title;
+              if (p.thumbnail) existing.thumbnail = p.thumbnail;
+            }
+          });
+        const playlists = Array.from(plMap.values()).map((pl) => ({
+          ...pl,
+          videos: [...pl.videos].sort((a, b) => (Number(a.playlistOrder) || 9999) - (Number(b.playlistOrder) || 9999)),
+        }));
+        const singleCount = videoClasses.filter((v) => !v.playlistId).length;
+        const q = studentVideoSearch.trim().toLowerCase();
+        const filteredList = videoClasses
+          .filter((vc) => {
+            const matchPl =
+              studentVideoPlaylistFilter === 'all' ||
+              (studentVideoPlaylistFilter === 'single' ? !vc.playlistId : vc.playlistId === studentVideoPlaylistFilter);
+            if (!matchPl) return false;
+            if (!q) return true;
+            return (
+              vc.title.toLowerCase().includes(q) ||
+              (vc.subject && vc.subject.toLowerCase().includes(q)) ||
+              (vc.instructor && vc.instructor.toLowerCase().includes(q)) ||
+              (vc.playlistTitle && vc.playlistTitle.toLowerCase().includes(q))
+            );
+          })
+          .sort((a, b) => {
+            if (a.playlistId && a.playlistId === b.playlistId) {
+              return (Number(a.playlistOrder) || 9999) - (Number(b.playlistOrder) || 9999);
+            }
+            return 0;
+          });
+
+        return (
+          <div className="space-y-6">
+            <div className="rounded-3xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-6 space-y-4">
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                <div>
+                  <h3 className="text-lg font-extrabold flex items-center gap-2">
+                    <PlayCircle className="w-5 h-5 text-rose-500" /> গুরুত্বপূর্ণ ভিডিও ক্লাস ও প্লেলিস্ট ({videoClasses.length})
+                  </h3>
+                  <p className="text-xs text-slate-500 mt-0.5">
+                    সরাসরি ওয়েবসাইটের নিজস্ব প্লেয়ার থেকেই সকল ভিডিও ক্লাস ও প্লেলিস্ট দেখুন
+                  </p>
+                </div>
+                <div className="flex flex-wrap items-center gap-2">
+                  <div className="relative w-full sm:w-56">
+                    <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-2.5" />
+                    <input
+                      type="text"
+                      value={studentVideoSearch}
+                      onChange={(e) => setStudentVideoSearch(e.target.value)}
+                      placeholder="ভিডিও খুঁজুন..."
+                      className="w-full pl-8 pr-3 py-2 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 text-xs outline-none focus:border-rose-500"
+                    />
+                  </div>
+                  {onOpenVideoClassesView && (
+                    <button
+                      type="button"
+                      onClick={onOpenVideoClassesView}
+                      className="px-3.5 py-2 rounded-xl border border-rose-500/30 text-rose-600 dark:text-rose-400 text-xs font-bold hover:border-rose-500"
+                    >
+                      পূর্ণ পেজে দেখুন →
+                    </button>
+                  )}
+                </div>
+              </div>
+
+              {playlists.length > 0 && (
+                <div className="space-y-3 pt-1">
+                  <div className="flex flex-wrap gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => setStudentVideoPlaylistFilter('all')}
+                      className={`px-3 py-1.5 rounded-lg text-xs font-bold ${
+                        studentVideoPlaylistFilter === 'all'
+                          ? 'bg-rose-600 text-white'
+                          : 'bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300'
+                      }`}
+                    >
+                      সবগুলো ({videoClasses.length})
+                    </button>
+                    {singleCount > 0 && (
+                      <button
+                        type="button"
+                        onClick={() => setStudentVideoPlaylistFilter('single')}
+                        className={`px-3 py-1.5 rounded-lg text-xs font-bold ${
+                          studentVideoPlaylistFilter === 'single'
+                            ? 'bg-rose-600 text-white'
+                            : 'bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300'
+                        }`}
+                      >
+                        একক ভিডিও ({singleCount})
+                      </button>
+                    )}
+                    {playlists.map((pl) => (
+                      <button
+                        key={pl.id}
+                        type="button"
+                        onClick={() => setStudentVideoPlaylistFilter(pl.id)}
+                        className={`px-3 py-1.5 rounded-lg text-xs font-bold max-w-[220px] truncate ${
+                          studentVideoPlaylistFilter === pl.id
+                            ? 'bg-rose-600 text-white'
+                            : 'bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300'
+                        }`}
+                      >
+                        {pl.title} ({pl.videos.length})
+                      </button>
+                    ))}
+                  </div>
+
+                  <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
+                    {playlists.map((pl) => (
+                      <div key={`st-pl-${pl.id}`} className="p-3 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950/60 flex items-center gap-3">
+                        <div className="w-20 aspect-video rounded-lg overflow-hidden bg-slate-900 shrink-0">
+                          <img src={pl.thumbnail} alt={pl.title} className="w-full h-full object-cover" />
+                        </div>
+                        <div className="min-w-0 flex-1 space-y-1">
+                          <p className="text-xs font-extrabold line-clamp-1">{pl.title}</p>
+                          <p className="text-[11px] text-slate-500 flex items-center gap-1">
+                            <ListVideo className="w-3 h-3 text-rose-500" /> {pl.videos.length} টি ভিডিও
+                          </p>
+                          {pl.videos[0] && (
+                            <button
+                              type="button"
+                              onClick={() => (onOpenVideoClass ? onOpenVideoClass(pl.videos[0]) : onOpenVideoClassesView?.())}
+                              className="px-2.5 py-1 rounded-lg bg-rose-600 hover:bg-rose-700 text-white text-[10px] font-bold inline-flex items-center gap-1"
+                            >
+                              <PlayCircle className="w-3 h-3" /> প্লেলিস্ট দেখুন
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              {filteredList.length === 0 ? (
+                <div className="p-10 rounded-2xl border border-dashed border-slate-300 dark:border-slate-700 text-center space-y-2">
+                  <PlayCircle className="w-8 h-8 text-rose-500/60 mx-auto" />
+                  <p className="text-sm font-bold">এখনো কোনো ভিডিও ক্লাস যুক্ত করা হয়নি</p>
+                </div>
+              ) : (
+                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
+                  {filteredList.map((vc) => (
+                    <div key={vc.id} className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950/50 overflow-hidden flex flex-col justify-between">
+                      <div>
+                        <button
+                          type="button"
+                          onClick={() => (onOpenVideoClass ? onOpenVideoClass(vc) : onOpenVideoClassesView?.())}
+                          className="w-full text-left block"
+                        >
+                          <div className="aspect-video bg-slate-950 relative overflow-hidden">
+                            <img
+                              src={vc.thumbnail || `https://img.youtube.com/vi/${vc.videoId}/hqdefault.jpg`}
+                              alt={vc.title}
+                              className="w-full h-full object-cover"
+                            />
+                            <div className="absolute inset-0 bg-slate-950/35 flex items-center justify-center">
+                              <div className="w-11 h-11 rounded-full bg-rose-600 text-white flex items-center justify-center shadow-lg">
+                                <PlayCircle className="w-6 h-6" />
+                              </div>
+                            </div>
+                            <span className="absolute top-2 left-2 px-2 py-0.5 rounded bg-slate-950/80 text-white text-[10px] font-bold">
+                              {vc.playlistOrder ? `#${vc.playlistOrder} · ` : ''}{vc.subject || 'ভিডিও ক্লাস'}
+                            </span>
+                          </div>
+                          <div className="p-4 space-y-1">
+                            <h4 className="font-bold text-sm line-clamp-2">{vc.title}</h4>
+                            {vc.playlistTitle && <p className="text-[11px] text-rose-500 font-bold truncate">{vc.playlistTitle}</p>}
+                            {vc.instructor && <p className="text-xs text-slate-500">শিক্ষক: {vc.instructor}</p>}
+                          </div>
+                        </button>
+                      </div>
+                      <div className="px-4 pb-4">
+                        <button
+                          type="button"
+                          onClick={() => (onOpenVideoClass ? onOpenVideoClass(vc) : onOpenVideoClassesView?.())}
+                          className="w-full py-2 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-xs font-extrabold inline-flex items-center justify-center gap-1.5"
+                        >
+                          <PlayCircle className="w-4 h-4" /> ভিডিও দেখুন
+                        </button>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          </div>
+        );
+      })()}
+
+      {/* KNOWLEDGE & ENTERTAINMENT HISTORY, SAVED & PUBLISHED VIDEOS */}
       {subTab === 'entertainment' && (() => {
         const savedList = myBookmarks.filter((b) => b.listType === 'saved');
         const watchLaterList = myBookmarks.filter((b) => b.listType === 'watch_later');
+        const entPlMap = new Map<string, { id: string; title: string; thumbnail: string; videos: EntertainmentVideo[] }>();
+        entertainmentVideos.forEach((v) => {
+          if (!v.playlistId) return;
+          const existing = entPlMap.get(v.playlistId);
+          if (existing) {
+            existing.videos.push(v);
+          } else {
+            entPlMap.set(v.playlistId, {
+              id: v.playlistId,
+              title: v.playlistTitle || 'YouTube প্লেলিস্ট',
+              thumbnail: v.thumbnailUrl || (v.youtubeVideoId ? `https://img.youtube.com/vi/${v.youtubeVideoId}/hqdefault.jpg` : ''),
+              videos: [v],
+            });
+          }
+        });
+        youtubePlaylists
+          .filter((p) => p.targetSection === 'entertainment')
+          .forEach((p) => {
+            const existing = entPlMap.get(p.playlistId);
+            if (existing) {
+              if (p.title) existing.title = p.title;
+              if (p.thumbnail) existing.thumbnail = p.thumbnail;
+            }
+          });
+        const entPlaylists = Array.from(entPlMap.values()).map((pl) => ({
+          ...pl,
+          videos: [...pl.videos].sort((a, b) => (Number(a.playlistOrder) || 9999) - (Number(b.playlistOrder) || 9999)),
+        }));
 
         const resolveItem = (bm: EntertainmentBookmark) => {
           if (bm.itemType === 'video') {
@@ -1038,6 +1292,137 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
 
         return (
           <div className="space-y-6">
+            {/* All Published Knowledge & Entertainment Videos and Playlists */}
+            <div className="rounded-3xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-6 space-y-5">
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div>
+                  <h3 className="text-lg font-extrabold flex items-center gap-2">
+                    <Film className="w-5 h-5 text-indigo-500" /> প্রকাশিত শিক্ষামূলক ভিডিও ও প্লেলিস্ট ({entertainmentVideos.length})
+                  </h3>
+                  <p className="text-xs text-slate-500 mt-0.5">
+                    ওয়েবসাইটের নিজস্ব ভিডিও প্লেয়ারে সরাসরি শিক্ষামূলক ভিডিও ও প্লেলিস্ট দেখুন
+                  </p>
+                </div>
+                {onOpenEntertainmentView && (
+                  <button
+                    type="button"
+                    onClick={onOpenEntertainmentView}
+                    className="px-3.5 py-2 rounded-xl border border-indigo-500/30 text-indigo-500 text-xs font-bold hover:border-indigo-500"
+                  >
+                    জ্ঞান ও বিনোদন স্টুডিওতে যান →
+                  </button>
+                )}
+              </div>
+
+              {entPlaylists.length > 0 && (
+                <div className="space-y-2.5">
+                  <h4 className="text-xs font-extrabold text-indigo-500 flex items-center gap-1.5">
+                    <ListVideo className="w-4 h-4" /> সংরক্ষিত প্লেলিস্ট ({entPlaylists.length})
+                  </h4>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
+                    {entPlaylists.map((pl) => (
+                      <div key={`ent-pl-${pl.id}`} className="p-3 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950/60 flex items-center gap-3">
+                        <div className="w-20 aspect-video rounded-lg overflow-hidden bg-slate-900 shrink-0">
+                          {pl.thumbnail && isSafeUrl(pl.thumbnail) && (
+                            <img src={pl.thumbnail} alt={pl.title} referrerPolicy="no-referrer" className="w-full h-full object-cover" />
+                          )}
+                        </div>
+                        <div className="min-w-0 flex-1 space-y-1">
+                          <p className="text-xs font-extrabold line-clamp-1">{pl.title}</p>
+                          <p className="text-[11px] text-slate-500">{pl.videos.length} টি ভিডিও</p>
+                          {pl.videos[0] && onOpenEntertainmentItem && (
+                            <button
+                              type="button"
+                              onClick={() => onOpenEntertainmentItem('video', pl.videos[0].id)}
+                              className="px-2.5 py-1 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white text-[10px] font-bold inline-flex items-center gap-1"
+                            >
+                              <Play className="w-3 h-3" /> প্লেলিস্ট দেখুন
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              {entertainmentVideos.length === 0 && entertainmentSeries.length === 0 ? (
+                <p className="text-sm text-slate-500">এখনো কোনো শিক্ষামূলক ভিডিও বা ওয়েব সিরিজ প্রকাশিত হয়নি।</p>
+              ) : (
+                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
+                  {entertainmentVideos.map((vid) => (
+                    <div key={`st-ev-${vid.id}`} className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950/50 overflow-hidden flex flex-col justify-between">
+                      <div>
+                        <div className="aspect-video bg-slate-900 relative overflow-hidden">
+                          {(vid.thumbnailUrl || vid.youtubeVideoId) && (
+                            <img
+                              src={vid.thumbnailUrl || `https://img.youtube.com/vi/${vid.youtubeVideoId}/hqdefault.jpg`}
+                              alt={vid.title}
+                              referrerPolicy="no-referrer"
+                              className="w-full h-full object-cover"
+                            />
+                          )}
+                          <span className="absolute top-2 left-2 px-2 py-0.5 rounded bg-slate-950/80 text-white text-[10px] font-bold">
+                            {vid.playlistOrder ? `#${vid.playlistOrder} · ` : ''}{vid.categoryName || 'ভিডিও'}
+                          </span>
+                          {vid.duration && (
+                            <span className="absolute bottom-2 right-2 px-2 py-0.5 rounded bg-slate-950/85 text-white text-[10px] font-bold tabular-nums">
+                              {vid.duration}
+                            </span>
+                          )}
+                        </div>
+                        <div className="p-4 space-y-1">
+                          <h4 className="font-bold text-sm line-clamp-2">{vid.title}</h4>
+                          {vid.playlistTitle && <p className="text-[11px] text-indigo-500 font-bold truncate">{vid.playlistTitle}</p>}
+                          {vid.description && <p className="text-xs text-slate-500 line-clamp-2">{vid.description}</p>}
+                        </div>
+                      </div>
+                      {onOpenEntertainmentItem && (
+                        <div className="px-4 pb-4">
+                          <button
+                            type="button"
+                            onClick={() => onOpenEntertainmentItem('video', vid.id)}
+                            className="w-full py-2 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-extrabold inline-flex items-center justify-center gap-1.5"
+                          >
+                            <Play className="w-3.5 h-3.5" /> ভিডিও দেখুন
+                          </button>
+                        </div>
+                      )}
+                    </div>
+                  ))}
+                  {entertainmentSeries.map((ser) => (
+                    <div key={`st-es-${ser.id}`} className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950/50 overflow-hidden flex flex-col justify-between">
+                      <div>
+                        <div className="aspect-video bg-slate-900 relative overflow-hidden">
+                          {ser.coverImage && isSafeUrl(ser.coverImage) && (
+                            <img src={ser.coverImage} alt={ser.title} referrerPolicy="no-referrer" className="w-full h-full object-cover" />
+                          )}
+                          <span className="absolute top-2 left-2 px-2 py-0.5 rounded bg-amber-500 text-slate-950 text-[10px] font-extrabold">
+                            ওয়েব সিরিজ
+                          </span>
+                        </div>
+                        <div className="p-4 space-y-1">
+                          <h4 className="font-bold text-sm line-clamp-2">{ser.title}</h4>
+                          <p className="text-xs text-slate-500 line-clamp-2">{ser.description}</p>
+                        </div>
+                      </div>
+                      {onOpenEntertainmentItem && (
+                        <div className="px-4 pb-4">
+                          <button
+                            type="button"
+                            onClick={() => onOpenEntertainmentItem('series', ser.id, ser.id)}
+                            className="w-full py-2 rounded-xl bg-amber-500 hover:bg-amber-600 text-slate-950 text-xs font-extrabold inline-flex items-center justify-center gap-1.5"
+                          >
+                            <Play className="w-3.5 h-3.5" /> পর্ব দেখুন
+                          </button>
+                        </div>
+                      )}
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+
             <div className="rounded-3xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-6 space-y-4">
               <h3 className="text-lg font-extrabold flex items-center gap-2">
                 <Film className="w-5 h-5 text-indigo-500" /> দেখা ভিডিও ও সিরিজের ইতিহাস ({myWatchHistory.length})

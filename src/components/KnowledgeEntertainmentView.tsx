@@ -12,6 +12,7 @@ import {
   EntertainmentFeaturedContent,
   EntertainmentWatchHistory,
   EntertainmentBookmark,
+  YoutubePlaylistRecord,
   User,
 } from '../types';
 import {
@@ -20,6 +21,7 @@ import {
   ENTERTAINMENT_FILTER_TABS,
 } from '../data/entertainmentCategories';
 import { isSafeUrl } from '../utils/coverGenerator';
+import { YouTubeInternalPlayer } from './YouTubeInternalPlayer';
 
 // Unique minimal icon for Knowledge & Entertainment (Book pages + Play triangle)
 export const KnowledgeHubIcon: React.FC<{ className?: string }> = ({ className = 'w-5 h-5' }) => (
@@ -62,6 +64,7 @@ interface KnowledgeEntertainmentViewProps {
   initialSeries: EntertainmentSeries[];
   initialEpisodes: EntertainmentEpisode[];
   initialFeatured: EntertainmentFeaturedContent;
+  savedPlaylists?: YoutubePlaylistRecord[];
   currentUser: User | null;
   authToken: string;
   isAdmin: boolean;
@@ -111,6 +114,7 @@ export const KnowledgeEntertainmentView: React.FC<KnowledgeEntertainmentViewProp
   initialSeries,
   initialEpisodes,
   initialFeatured,
+  savedPlaylists = [],
   currentUser,
   authToken,
   isAdmin,
@@ -414,7 +418,7 @@ export const KnowledgeEntertainmentView: React.FC<KnowledgeEntertainmentViewProp
 
   const filteredVideos = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
-    return videos.filter((v) => {
+    const list = videos.filter((v) => {
       if (!matchesFilterTab(v.categoryId, v.categoryName, v.subTopic)) return false;
       if (selectedSubTopic && (v.subTopic || '').toLowerCase() !== selectedSubTopic.toLowerCase()) return false;
       if (!q) return true;
@@ -422,9 +426,24 @@ export const KnowledgeEntertainmentView: React.FC<KnowledgeEntertainmentViewProp
         v.title.toLowerCase().includes(q) ||
         (v.description && v.description.toLowerCase().includes(q)) ||
         (v.categoryName && v.categoryName.toLowerCase().includes(q)) ||
-        (v.subTopic && v.subTopic.toLowerCase().includes(q))
+        (v.subTopic && v.subTopic.toLowerCase().includes(q)) ||
+        (v.playlistTitle && v.playlistTitle.toLowerCase().includes(q))
       );
     });
+    const plFirstIdx = new Map<string, number>();
+    list.forEach((item, idx) => {
+      if (item.playlistId && !plFirstIdx.has(item.playlistId)) {
+        plFirstIdx.set(item.playlistId, idx);
+      }
+    });
+    return list
+      .map((item, idx) => ({
+        item,
+        groupIdx: item.playlistId ? (plFirstIdx.get(item.playlistId) ?? idx) : idx,
+        orderVal: item.playlistId ? (Number(item.playlistOrder) || 99999) : idx,
+      }))
+      .sort((a, b) => (a.groupIdx !== b.groupIdx ? a.groupIdx - b.groupIdx : a.orderVal - b.orderVal))
+      .map((entry) => entry.item);
   }, [videos, searchQuery, activeFilter, selectedSubTopic, categories]);
 
   const filteredSeries = useMemo(() => {
@@ -466,6 +485,52 @@ export const KnowledgeEntertainmentView: React.FC<KnowledgeEntertainmentViewProp
     () => [...videos].sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime()).slice(0, 12),
     [videos]
   );
+
+  const playlistCollections = useMemo(() => {
+    const map = new Map<string, { id: string; title: string; thumbnail: string; videos: EntertainmentVideo[] }>();
+    videos.forEach((v) => {
+      if (!v.playlistId) return;
+      const existing = map.get(v.playlistId);
+      if (existing) {
+        existing.videos.push(v);
+      } else {
+        map.set(v.playlistId, {
+          id: v.playlistId,
+          title: v.playlistTitle || 'YouTube প্লেলিস্ট',
+          thumbnail: v.thumbnailUrl || (v.youtubeVideoId ? `https://img.youtube.com/vi/${v.youtubeVideoId}/hqdefault.jpg` : ARTWORK.scienceLab),
+          videos: [v],
+        });
+      }
+    });
+    savedPlaylists.forEach((pl) => {
+      const existing = map.get(pl.playlistId);
+      if (existing) {
+        if (pl.title) existing.title = pl.title;
+        if (pl.thumbnail) existing.thumbnail = pl.thumbnail;
+      }
+    });
+    return Array.from(map.values()).map((pl) => ({
+      ...pl,
+      videos: [...pl.videos].sort((a, b) => (Number(a.playlistOrder) || 9999) - (Number(b.playlistOrder) || 9999)),
+    }));
+  }, [videos, savedPlaylists]);
+
+  const orderedAllVideos = useMemo(() => {
+    const plFirstIdx = new Map<string, number>();
+    videos.forEach((item, idx) => {
+      if (item.playlistId && !plFirstIdx.has(item.playlistId)) {
+        plFirstIdx.set(item.playlistId, idx);
+      }
+    });
+    return videos
+      .map((item, idx) => ({
+        item,
+        groupIdx: item.playlistId ? (plFirstIdx.get(item.playlistId) ?? idx) : idx,
+        orderVal: item.playlistId ? (Number(item.playlistOrder) || 99999) : idx,
+      }))
+      .sort((a, b) => (a.groupIdx !== b.groupIdx ? a.groupIdx - b.groupIdx : a.orderVal - b.orderVal))
+      .map((entry) => entry.item);
+  }, [videos]);
 
   const animationCategory = categories.find((c) => c.sectionKey === 'animation' || c.id === 'ent-animation');
   const skillsCategory = categories.find((c) => c.sectionKey === 'skills' || c.id === 'ent-skills');
@@ -690,6 +755,19 @@ export const KnowledgeEntertainmentView: React.FC<KnowledgeEntertainmentViewProp
     const prevEpisode = currentEpIdx > 0 ? seriesEpisodes[currentEpIdx - 1] : null;
     const nextEpisode = currentEpIdx >= 0 && currentEpIdx < seriesEpisodes.length - 1 ? seriesEpisodes[currentEpIdx + 1] : null;
 
+    const playlistVideos = !isEp && activeVideo?.playlistId
+      ? videos
+          .filter((v) => v.playlistId === activeVideo.playlistId)
+          .sort((a, b) => (Number(a.playlistOrder) || 9999) - (Number(b.playlistOrder) || 9999))
+      : [];
+    const currentPlIdx = !isEp && activeVideo && playlistVideos.length > 0
+      ? playlistVideos.findIndex((v) => v.id === activeVideo.id)
+      : -1;
+    const prevPlaylistVideo = currentPlIdx > 0 ? playlistVideos[currentPlIdx - 1] : null;
+    const nextPlaylistVideo = currentPlIdx >= 0 && currentPlIdx < playlistVideos.length - 1
+      ? playlistVideos[currentPlIdx + 1]
+      : null;
+
     const relatedVideos = videos
       .filter((v) => v.id !== item.id && (!activeVideo || v.categoryId === activeVideo.categoryId))
       .slice(0, 8);
@@ -730,16 +808,40 @@ export const KnowledgeEntertainmentView: React.FC<KnowledgeEntertainmentViewProp
 
         {/* Theater Player */}
         <div className="rounded-3xl overflow-hidden border border-slate-800 bg-black shadow-2xl">
-          <div className="aspect-video w-full bg-black relative">
-            {item.videoSource === 'youtube' && item.youtubeVideoId ? (
-              <iframe
-                src={`https://www.youtube.com/embed/${encodeURIComponent(item.youtubeVideoId)}?rel=0`}
-                title={item.title}
-                className="w-full h-full"
-                allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture"
-                allowFullScreen
-              />
-            ) : safeStorageUrl ? (
+          {item.videoSource === 'youtube' && item.youtubeVideoId ? (
+            <YouTubeInternalPlayer
+              key={item.youtubeVideoId}
+              videoId={item.youtubeVideoId}
+              title={item.title}
+              autoplay
+              startSeconds={histRecord && !histRecord.completed ? histRecord.progressSeconds : 0}
+              hasPrev={Boolean(isEp ? prevEpisode : prevPlaylistVideo)}
+              hasNext={Boolean(isEp ? nextEpisode : nextPlaylistVideo)}
+              onPrev={() => {
+                if (isEp && prevEpisode) openWatchEpisode(prevEpisode, activeSeries);
+                else if (!isEp && prevPlaylistVideo) openWatchVideo(prevPlaylistVideo);
+              }}
+              onNext={() => {
+                if (isEp && nextEpisode) openWatchEpisode(nextEpisode, activeSeries);
+                else if (!isEp && nextPlaylistVideo) openWatchVideo(nextPlaylistVideo);
+              }}
+              onProgressTick={(curSec, durSec) => {
+                if (authToken) recordWatchProgress(itemType, item.id, curSec, durSec, false);
+              }}
+              onEnded={(durSec) => {
+                if (authToken) {
+                  recordWatchProgress(itemType, item.id, durSec, durSec, true);
+                  onNotify('ভিডিওটি সম্পূর্ণ দেখা হয়েছে!');
+                }
+                if (isEp && nextEpisode) {
+                  openWatchEpisode(nextEpisode, activeSeries);
+                } else if (!isEp && nextPlaylistVideo) {
+                  openWatchVideo(nextPlaylistVideo);
+                }
+              }}
+            />
+          ) : safeStorageUrl ? (
+            <div className="aspect-video w-full bg-black relative">
               <video
                 key={safeStorageUrl}
                 controls
@@ -765,13 +867,13 @@ export const KnowledgeEntertainmentView: React.FC<KnowledgeEntertainmentViewProp
                   onNotify('ভিডিওটি সম্পূর্ণ দেখা হয়েছে!');
                 }}
               />
-            ) : (
-              <div className="w-full h-full flex flex-col items-center justify-center p-6 text-center space-y-2">
-                <Film className="w-10 h-10 text-slate-500" />
-                <p className="text-sm text-slate-400">ভিডিও সোর্স লোড করা যায়নি</p>
-              </div>
-            )}
-          </div>
+            </div>
+          ) : (
+            <div className="aspect-video w-full bg-black relative flex flex-col items-center justify-center p-6 text-center space-y-2">
+              <Film className="w-10 h-10 text-slate-500" />
+              <p className="text-sm text-slate-400">ভিডিও সোর্স লোড করা যায়নি</p>
+            </div>
+          )}
         </div>
 
         {/* Video Info & Controls */}
@@ -859,6 +961,28 @@ export const KnowledgeEntertainmentView: React.FC<KnowledgeEntertainmentViewProp
                   <ChevronRight className="w-4 h-4" />
                 </button>
               )}
+
+              {prevPlaylistVideo && (
+                <button
+                  type="button"
+                  onClick={() => openWatchVideo(prevPlaylistVideo)}
+                  className="px-4 py-2.5 rounded-xl border border-slate-800 bg-slate-900 hover:border-slate-600 text-xs font-bold text-slate-200 inline-flex items-center gap-1.5 min-h-[40px]"
+                >
+                  <ChevronLeft className="w-4 h-4" />
+                  <span>আগের ভিডিও</span>
+                </button>
+              )}
+
+              {nextPlaylistVideo && (
+                <button
+                  type="button"
+                  onClick={() => openWatchVideo(nextPlaylistVideo)}
+                  className="px-4 py-2.5 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-bold inline-flex items-center gap-1.5 min-h-[40px]"
+                >
+                  <span>পরবর্তী ভিডিও</span>
+                  <ChevronRight className="w-4 h-4" />
+                </button>
+              )}
             </div>
 
             <div className="rounded-2xl border border-slate-800 bg-slate-900/70 p-5 space-y-2">
@@ -869,7 +993,7 @@ export const KnowledgeEntertainmentView: React.FC<KnowledgeEntertainmentViewProp
             </div>
           </div>
 
-          {/* Series Episodes Playlist OR Quick Sidebar */}
+          {/* Series Episodes Playlist OR Uploaded Playlist Videos OR Quick Sidebar */}
           <div className="lg:col-span-4 space-y-4">
             {isEp && seriesEpisodes.length > 0 ? (
               <div className="rounded-2xl border border-slate-800 bg-slate-900/80 p-4 space-y-3">
@@ -902,6 +1026,48 @@ export const KnowledgeEntertainmentView: React.FC<KnowledgeEntertainmentViewProp
                           </p>
                           <p className="text-xs font-bold text-white truncate">{ep.title}</p>
                           <p className="text-[11px] text-slate-400">{ep.duration}</p>
+                        </div>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            ) : !isEp && playlistVideos.length > 0 ? (
+              <div className="rounded-2xl border border-slate-800 bg-slate-900/80 p-4 space-y-3">
+                <div className="flex items-center justify-between gap-2">
+                  <h3 className="font-bold text-sm text-white flex items-center gap-2 min-w-0">
+                    <ListVideo className="w-4 h-4 text-indigo-400 shrink-0" />
+                    <span className="truncate">{activeVideo?.playlistTitle || 'প্লেলিস্টের ভিডিওসমূহ'}</span>
+                  </h3>
+                  <span className="text-[11px] font-bold text-slate-400 tabular-nums shrink-0">
+                    {currentPlIdx + 1}/{playlistVideos.length}
+                  </span>
+                </div>
+                <div className="space-y-2 max-h-[420px] overflow-y-auto pr-1">
+                  {playlistVideos.map((pv, idx) => {
+                    const isCur = pv.id === activeVideo?.id;
+                    const watched = watchHistory.some((h) => h.itemType === 'video' && h.itemId === pv.id && h.completed);
+                    return (
+                      <button
+                        key={pv.id}
+                        type="button"
+                        onClick={() => openWatchVideo(pv)}
+                        className={`w-full p-2.5 rounded-xl border text-left flex items-center gap-3 transition ${
+                          isCur
+                            ? 'border-indigo-500 bg-indigo-500/15'
+                            : 'border-slate-800 bg-slate-950/60 hover:border-slate-700'
+                        }`}
+                      >
+                        <div className="relative w-20 aspect-video rounded-lg overflow-hidden bg-slate-900 shrink-0">
+                          <SafeMediaThumb src={pv.thumbnailUrl} alt={pv.title} fallbackImg={getCategoryArtwork(pv.categoryId)} />
+                        </div>
+                        <div className="min-w-0 flex-1">
+                          <p className="text-[11px] font-bold text-indigo-300 flex items-center justify-between">
+                            <span>#{pv.playlistOrder || idx + 1} {isCur ? '· এখন চলছে' : ''}</span>
+                            {watched && <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400" />}
+                          </p>
+                          <p className="text-xs font-bold text-white line-clamp-2 leading-snug">{pv.title}</p>
+                          <p className="text-[11px] text-slate-400">{pv.duration || '10:00'}</p>
                         </div>
                       </button>
                     );
@@ -1391,6 +1557,45 @@ export const KnowledgeEntertainmentView: React.FC<KnowledgeEntertainmentViewProp
                   </div>
                 )}
 
+                {/* Playlist Collections Showcase */}
+                {playlistCollections.length > 0 && (
+                  <section className="space-y-4">
+                    <div>
+                      <h3 className="text-xl sm:text-2xl font-extrabold text-white flex items-center gap-2">
+                        <ListVideo className="w-6 h-6 text-indigo-400" /> প্লেলিস্ট কালেকশন ({playlistCollections.length})
+                      </h3>
+                      <p className="text-xs text-slate-400 mt-0.5">
+                        এক ক্লিকে সম্পূর্ণ প্লেলিস্ট ওয়েবসাইটের নিজস্ব প্লেয়ারে দেখুন
+                      </p>
+                    </div>
+                    <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
+                      {playlistCollections.map((pl) => (
+                        <div
+                          key={pl.id}
+                          className="rounded-2xl border border-slate-800 bg-slate-900/90 hover:border-indigo-500/60 overflow-hidden flex items-center gap-3.5 p-3.5 transition"
+                        >
+                          <div className="w-28 aspect-video rounded-xl bg-slate-950 overflow-hidden shrink-0">
+                            <SafeMediaThumb src={pl.thumbnail} alt={pl.title} fallbackImg={ARTWORK.scienceLab} />
+                          </div>
+                          <div className="min-w-0 flex-1 space-y-1.5">
+                            <p className="text-sm font-extrabold text-white line-clamp-2">{pl.title}</p>
+                            <p className="text-[11px] text-indigo-300 font-bold">{pl.videos.length} টি ভিডিও</p>
+                            {pl.videos[0] && (
+                              <button
+                                type="button"
+                                onClick={() => openWatchVideo(pl.videos[0])}
+                                className="px-3 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-bold inline-flex items-center gap-1"
+                              >
+                                <Play className="w-3 h-3 fill-current" /> প্লেলিস্ট দেখুন
+                              </button>
+                            )}
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  </section>
+                )}
+
                 {/* Trending Now */}
                 {renderHorizontalRail(
                   'Trending Now',
@@ -1455,6 +1660,27 @@ export const KnowledgeEntertainmentView: React.FC<KnowledgeEntertainmentViewProp
                   inspirationVideos.map(renderVideoCard),
                   inspirationCategory?.subTopics || [],
                   'inspiration'
+                )}
+
+                {/* Complete Unclipped Library of All Published Videos */}
+                {orderedAllVideos.length > 0 && (
+                  <section className="space-y-4 pt-2">
+                    <div>
+                      <h3 className="text-xl sm:text-2xl font-extrabold text-white">
+                        সকল প্রকাশিত ভিডিও ({orderedAllVideos.length})
+                      </h3>
+                      <p className="text-xs text-slate-400 mt-0.5">
+                        সংরক্ষিত ও প্রকাশিত সকল ভিডিও এখানে একসাথে দেখুন
+                      </p>
+                    </div>
+                    <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+                      {orderedAllVideos.map((v) => (
+                        <div key={`all-vid-${v.id}`} className="w-full [&>div]:w-full">
+                          {renderVideoCard(v)}
+                        </div>
+                      ))}
+                    </div>
+                  </section>
                 )}
 
                 {/* Popular Categories Visual Showcase */}

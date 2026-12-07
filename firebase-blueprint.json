@@ -122,6 +122,10 @@
         "subject": { "type": "string", "maxLength": 120 },
         "instructor": { "type": "string", "maxLength": 160 },
         "description": { "type": "string", "maxLength": 3000 },
+        "duration": { "type": "string", "maxLength": 40 },
+        "playlistId": { "type": "string", "maxLength": 128 },
+        "playlistTitle": { "type": "string", "maxLength": 240 },
+        "playlistOrder": { "type": "number" },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }
       },
@@ -295,6 +299,9 @@
         "featuredStatus": { "type": "boolean" },
         "trendingStatus": { "type": "boolean" },
         "recommendedStatus": { "type": "boolean" },
+        "playlistId": { "type": "string", "maxLength": 128 },
+        "playlistTitle": { "type": "string", "maxLength": 240 },
+        "playlistOrder": { "type": "number" },
         "views": { "type": "number" },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }
@@ -500,7 +507,7 @@
     },
     "SkillCategoryGroup": {
       "title": "SkillCategoryGroup",
-      "description": "Student skills category group and sub-skills list.",
+      "description": "Student skill category group and sub-skills list.",
       "type": "object",
       "properties": {
         "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
@@ -511,6 +518,28 @@
         "updatedAt": { "type": "string", "format": "date-time" }
       },
       "required": ["id", "nameBn", "skills", "updatedAt"]
+    },
+    "YoutubePlaylist": {
+      "title": "YoutubePlaylist",
+      "description": "Saved YouTube playlist import record supporting incremental Playlist Updates.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "playlistId": { "type": "string", "minLength": 4, "maxLength": 128 },
+        "title": { "type": "string", "minLength": 1, "maxLength": 240 },
+        "channelTitle": { "type": "string", "maxLength": 160 },
+        "thumbnail": { "type": "string", "maxLength": 750000 },
+        "youtubeUrl": { "type": "string", "maxLength": 500 },
+        "targetSection": { "type": "string", "enum": ["video-classes", "entertainment"] },
+        "categoryId": { "type": "string", "maxLength": 128 },
+        "subject": { "type": "string", "maxLength": 120 },
+        "instructor": { "type": "string", "maxLength": 160 },
+        "totalCount": { "type": "number" },
+        "importedCount": { "type": "number" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "playlistId", "title", "youtubeUrl", "targetSection", "createdAt", "updatedAt"]
     }
   },
   "firestore": {
@@ -537,6 +566,10 @@
     "/video_classes/{videoId}": {
       "schema": { "$ref": "#/entities/VideoClass" },
       "description": "Important YouTube video classes."
+    },
+    "/youtube_playlists/{playlistDocId}": {
+      "schema": { "$ref": "#/entities/YoutubePlaylist" },
+      "description": "Admin-managed imported YouTube playlists for one-click Update Playlist checks."
     },
     "/cloth_products/{productId}": {
       "schema": { "$ref": "#/entities/ClothProduct" },

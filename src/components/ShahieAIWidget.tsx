@@ -1,5 +1,5 @@
 import React, { useState, useRef, useEffect } from 'react';
-import { Sparkles, X, Send, Image as ImageIcon, User, Bot, GraduationCap, BookOpenCheck, ExternalLink, PlayCircle } from 'lucide-react';
+import { Sparkles, X, Send, Image as ImageIcon, User, Bot, GraduationCap, BookOpenCheck, PlayCircle } from 'lucide-react';
 import { AcademicBook, ReaderBook, VideoClass } from '../types';
 
 interface RecommendedBook {
@@ -357,24 +357,16 @@ export const ShahieAIWidget: React.FC<ShahieAIWidgetProps> = ({
                               <div className="flex items-center gap-1.5 shrink-0">
                                 {onOpenVideoClass && (
                                   <button
+                                    type="button"
                                     onClick={() => {
                                       setIsOpen(false);
                                       onOpenVideoClass(c.id);
                                     }}
-                                    className="px-2.5 py-1.5 rounded-lg bg-sky-600 text-white font-bold text-[10px]"
+                                    className="px-3 py-1.5 rounded-lg bg-rose-600 hover:bg-rose-700 text-white font-bold text-[10px] inline-flex items-center gap-1"
                                   >
-                                    দেখুন
+                                    <PlayCircle className="w-3.5 h-3.5" /> দেখুন
                                   </button>
                                 )}
-                                <a
-                                  href={c.youtubeUrl}
-                                  target="_blank"
-                                  rel="noopener noreferrer"
-                                  className="p-1.5 rounded-lg bg-rose-600 text-white"
-                                  title="YouTube-এ দেখুন"
-                                >
-                                  <ExternalLink className="w-3.5 h-3.5" />
-                                </a>
                               </div>
                             </div>
                           ))}

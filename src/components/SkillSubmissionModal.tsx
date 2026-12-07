@@ -11,7 +11,8 @@ import {
   User,
 } from '../types';
 import { SKILL_WORK_STATUSES, SKILL_WORK_TYPES } from '../data/skillCategories';
-import { isSafeUrl, readFileAsDataUrl } from '../utils/coverGenerator';
+import { compressImageFileToDataUrl, isSafeUrl, readFileAsDataUrl } from '../utils/coverGenerator';
+import { syncSkillSubmissionDirectToCloud } from '../utils/cloudSync';
 
 interface SkillSubmissionModalProps {
   open: boolean;
@@ -269,7 +270,7 @@ export const SkillSubmissionModal: React.FC<SkillSubmissionModalProps> = ({
       onNotify('ছবির সাইজ ৩ মেগাবাইটের কম হতে হবে।');
       return;
     }
-    const dataUrl = await readFileAsDataUrl(file);
+    const dataUrl = await compressImageFileToDataUrl(file);
     setter(dataUrl);
   };
 
@@ -280,7 +281,7 @@ export const SkillSubmissionModal: React.FC<SkillSubmissionModalProps> = ({
     if (valid.length < files.length) {
       onNotify('৩ মেগাবাইটের বেশি বা ছবি ছাড়া অন্য ফাইল বাদ দেওয়া হয়েছে।');
     }
-    const urls = await Promise.all(valid.slice(0, 6 - galleryImages.length).map(readFileAsDataUrl));
+    const urls = await Promise.all(valid.slice(0, 6 - galleryImages.length).map((f) => compressImageFileToDataUrl(f)));
     setGalleryImages((prev) => [...prev, ...urls].slice(0, 6));
   };
 
@@ -457,6 +458,9 @@ export const SkillSubmissionModal: React.FC<SkillSubmissionModalProps> = ({
       });
       const json = await res.json();
       if (json.success) {
+        if (json.submission) {
+          await syncSkillSubmissionDirectToCloud(json.submission);
+        }
         onNotify(json.message || 'সফলভাবে সংরক্ষিত হয়েছে!');
         onSuccess();
         onClose();
